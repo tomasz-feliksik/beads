@@ -1374,10 +1374,17 @@ commands:
   - command: bd mol bond
     cases:
       - id: mol-bond
-        class: refuses
+        class: works
         args: [mol, bond, e2e-tbond1, e2e-tbond2, '--json']
-        exit: 1
-        words: 'operation "RunInTransaction" not supported by the http backend'
+        verify: [[show, e2e-tbond2, '--json']]
+      - id: mol-bond-formula-ref
+        class: works
+        fresh: true
+        setup: [[create, FD bond target, '--id', e2e-tbondref, '--json']]
+        args: [mol, bond, fd-check, e2e-tbondref, '--type', parallel, '--ref', flow, '--json']
+        ignore_fields: [created_by]
+        verify: [[dep, list, e2e-tbondref.flow.two, '--json'], [children, e2e-tbondref.flow, '--json'], [ready, '--json']]
+        note: 'created_by: the server records the actor on every create; the local transaction leaves it empty'
   - command: bd mol burn
     cases:
       - id: mol-burn
@@ -1408,6 +1415,13 @@ commands:
         class: works
         args: [mol, pour, fd-check, '--dry-run', '--json']
         compare: text
+      - id: mol-pour
+        class: works
+        fresh: true
+        args: [mol, pour, fd-check, '--json']
+        ignore_fields: [new_epic_id, id_mapping, id, issue_id, depends_on_id, parent, created_by]
+        verify: [[list, '--include-ephemeral', '--json']]
+        note: 'fresh: the poured ids are minted'
   - command: bd mol progress
     cases:
       - id: mol-progress
@@ -1458,6 +1472,14 @@ commands:
         class: works
         args: [mol, wisp, create, fd-check, '--dry-run', '--json']
         compare: text
+      - id: mol-wisp-create
+        class: works
+        fresh: true
+        args: [mol, wisp, create, fd-check, '--json']
+        expect_stdout: '"new_epic_id": "[a-z0-9]+-wisp-'
+        ignore_fields: [new_epic_id, id_mapping, id, issue_id, depends_on_id, parent, created_by]
+        verify: [[list, '--include-ephemeral', '--json']]
+        note: 'fresh: the wisp ids are minted'
   - command: bd mol wisp gc
     cases:
       - id: mol-wisp-gc

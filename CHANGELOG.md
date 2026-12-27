@@ -38,6 +38,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `core.autocrlf=true` is not reported outdated. `bd doctor` still compares
   versions.
 
+- **`bd mol pour`, `bd mol wisp` and `bd mol bond` work on a workspace
+  connected to a remote `bd serve` (`bd connect`).** They failed with
+  `operation "RunInTransaction" not supported by the http backend`, because the
+  issues and their dependencies were created inside a client-side transaction.
+  On a remote backend they now go to the server as one batch request, which it
+  applies all-or-nothing. Embedded, SQL-server and proxied-server workspaces
+  create molecules as before.
+
+  Four things differ on a remote backend. The server mints the ids, so a poured
+  issue is `bd-x7k` and not `bd-mol-x7k`, and an id filter such as
+  `linear.exclude_id_prefix` does not match it; wisps are still `bd-wisp-x7k`,
+  and the ids `--ref` gives are the same. A `--ref` bond whose ids already
+  exist is refused, where a local one overwrites them. The server records the
+  actor as `created_by` on the new issues, which a local pour leaves empty. The
+  batch request is not idempotent, so when the server's answer is lost the
+  command does not send it again: it says that the outcome is unknown and which
+  title to look for with `bd list`. One molecule is capped at 1000 issues and
+  dependencies together, and one with more than 100 needs a server that
+  advertises `issues.batchApplyLarge`.
+
 ## [1.4.2] - 2026-12-21
 
 A patch release on [1.4.1] with three fixes to the HTTP transport. Only
