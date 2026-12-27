@@ -909,8 +909,8 @@ func cloneSubgraph(ctx context.Context, s storage.DoltStorage, subgraph *Templat
 	}
 
 	var result *InstantiateResult
-	err := transact(ctx, s, "bd: clone template subgraph", func(tx storage.Transaction) error {
-		r, err := cloneSubgraphInto(ctx, storeMolWriter{DoltStorage: s, tx: tx}, subgraph, opts)
+	storedID, err := writeMolGraph(ctx, s, "bd: clone template subgraph", opts.Actor, func(w molGraphWriter) error {
+		r, err := cloneSubgraphInto(ctx, w, subgraph, opts)
 		if err != nil {
 			return err
 		}
@@ -920,10 +920,14 @@ func cloneSubgraph(ctx context.Context, s storage.DoltStorage, subgraph *Templat
 	if err != nil {
 		return nil, err
 	}
+	result.NewEpicID = storedID(result.NewEpicID)
+	for oldID, newID := range result.IDMapping {
+		result.IDMapping[oldID] = storedID(newID)
+	}
 	return result, nil
 }
 
-func cloneSubgraphInto(ctx context.Context, w molWriter, subgraph *TemplateSubgraph, opts CloneOptions) (*InstantiateResult, error) {
+func cloneSubgraphInto(ctx context.Context, w molGraphWriter, subgraph *TemplateSubgraph, opts CloneOptions) (*InstantiateResult, error) {
 	if err := flattenUnregisteredIssueTypes(ctx, w, subgraph.Issues, subgraph.Dependencies); err != nil {
 		return nil, fmt.Errorf("checking custom types for subgraph: %w", err)
 	}

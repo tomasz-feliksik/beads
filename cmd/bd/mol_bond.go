@@ -415,8 +415,8 @@ func operandType(isProtoIssue bool) string {
 // bondProtoProto bonds two protos to create a compound proto
 func bondProtoProto(ctx context.Context, s storage.DoltStorage, protoA, protoB *types.Issue, bondType, customTitle, actorName string) (*BondResult, error) {
 	var result *BondResult
-	err := transact(ctx, s, fmt.Sprintf("bd: bond protos %s + %s", protoA.ID, protoB.ID), func(tx storage.Transaction) error {
-		r, err := bondProtoProtoInto(ctx, storeMolWriter{DoltStorage: s, tx: tx}, protoA, protoB, bondType, customTitle, actorName)
+	storedID, err := writeMolGraph(ctx, s, fmt.Sprintf("bd: bond protos %s + %s", protoA.ID, protoB.ID), actorName, func(w molGraphWriter) error {
+		r, err := bondProtoProtoInto(ctx, w, protoA, protoB, bondType, customTitle, actorName)
 		if err != nil {
 			return err
 		}
@@ -426,10 +426,11 @@ func bondProtoProto(ctx context.Context, s storage.DoltStorage, protoA, protoB *
 	if err != nil {
 		return nil, err
 	}
+	result.ResultID = storedID(result.ResultID)
 	return result, nil
 }
 
-func bondProtoProtoInto(ctx context.Context, w molWriter, protoA, protoB *types.Issue, bondType, customTitle, actorName string) (*BondResult, error) {
+func bondProtoProtoInto(ctx context.Context, w molGraphWriter, protoA, protoB *types.Issue, bondType, customTitle, actorName string) (*BondResult, error) {
 	// Create compound proto: a new root that references both protos as children
 	// The compound root will be a new issue that ties them together
 	compoundTitle := fmt.Sprintf("Compound: %s + %s", protoA.Title, protoB.Title)
@@ -541,7 +542,7 @@ func bondProtoMolWithSubgraph(ctx context.Context, s storage.DoltStorage, protoS
 // bondProtoMolAttachInto is bondProtoMolWithSubgraph's counterpart for
 // callers that already have an open molWriter (the proxied-server duals),
 // so spawn + attach happen inside the caller's own transaction.
-func bondProtoMolAttachInto(ctx context.Context, w molWriter, protoSubgraph *TemplateSubgraph, proto, mol *types.Issue, bondType string, vars map[string]string, childRef string, actorName string, ephemeralFlag, pourFlag bool) (*BondResult, error) {
+func bondProtoMolAttachInto(ctx context.Context, w molGraphWriter, protoSubgraph *TemplateSubgraph, proto, mol *types.Issue, bondType string, vars map[string]string, childRef string, actorName string, ephemeralFlag, pourFlag bool) (*BondResult, error) {
 	if protoSubgraph == nil {
 		var err error
 		protoSubgraph, err = loadTemplateSubgraph(ctx, w, proto.ID)
@@ -736,8 +737,8 @@ func bondMolMol(ctx context.Context, s storage.DoltStorage, molA, molB *types.Is
 	}
 
 	var result *BondResult
-	err := transact(ctx, s, fmt.Sprintf("bd: bond molecules %s + %s", molA.ID, molB.ID), func(tx storage.Transaction) error {
-		r, err := bondMolMolInto(ctx, storeMolWriter{DoltStorage: s, tx: tx}, molA, molB, bondType, actorName)
+	_, err := writeMolGraph(ctx, s, fmt.Sprintf("bd: bond molecules %s + %s", molA.ID, molB.ID), actorName, func(w molGraphWriter) error {
+		r, err := bondMolMolInto(ctx, w, molA, molB, bondType, actorName)
 		if err != nil {
 			return err
 		}
@@ -750,7 +751,7 @@ func bondMolMol(ctx context.Context, s storage.DoltStorage, molA, molB *types.Is
 	return result, nil
 }
 
-func bondMolMolInto(ctx context.Context, w molWriter, molA, molB *types.Issue, bondType, actorName string) (*BondResult, error) {
+func bondMolMolInto(ctx context.Context, w molGraphWriter, molA, molB *types.Issue, bondType, actorName string) (*BondResult, error) {
 	// Add dependency: B links to A
 	// Sequential: use blocks (B runs after A completes)
 	// Conditional: use conditional-blocks (B runs only if A fails)

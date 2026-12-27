@@ -43,7 +43,9 @@ type molReader interface {
 
 var _ molReader = storage.DoltStorage(nil)
 
-type molWriter interface {
+// molGraphWriter is the part of molWriter that spawning and bonding molecules
+// use: they create issues and edges and nothing else.
+type molGraphWriter interface {
 	molReader
 	// CreateIssue carries the issue's Labels. There is deliberately no AddLabel
 	// verb beside it: a label written separately makes the plane decision a
@@ -53,6 +55,10 @@ type molWriter interface {
 	// says so on the issue it creates.
 	CreateIssue(ctx context.Context, issue *types.Issue, actor string) error
 	AddDependency(ctx context.Context, dep *types.Dependency, actor string) error
+}
+
+type molWriter interface {
+	molGraphWriter
 	UpdateIssue(ctx context.Context, id string, updates map[string]interface{}, actor string) error
 	CloseIssue(ctx context.Context, id, reason, actor string) error
 	DeleteIssue(ctx context.Context, id, actor string) error

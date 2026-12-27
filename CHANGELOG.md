@@ -1925,6 +1925,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no longer names the local actor, which is not the actor the server
   compared. Embedded, SQL-server and proxied-server workspaces are unchanged.
 
+- **`bd mol pour`, `bd mol wisp` and `bd mol bond` work on a workspace
+  connected to a remote `bd serve` (`bd connect`).** They failed with
+  `operation "RunInTransaction" not supported by the http backend`, because the
+  issues and their dependencies were created inside a client-side transaction.
+  On a remote backend they now go to the server as one batch request, which it
+  applies all-or-nothing. Embedded, SQL-server and proxied-server workspaces
+  create molecules as before.
+
+  Four things differ on a remote backend. The server mints the ids, so a poured
+  issue is `bd-x7k` and not `bd-mol-x7k`, and an id filter such as
+  `linear.exclude_id_prefix` does not match it; wisps are still `bd-wisp-x7k`,
+  and the ids `--ref` gives are the same. A `--ref` bond whose ids already
+  exist is refused, where a local one overwrites them. The server records the
+  actor as `created_by` on the new issues, which a local pour leaves empty. The
+  batch request is not idempotent, so when the server's answer is lost the
+  command does not send it again: it says that the outcome is unknown and which
+  title to look for with `bd list`. One molecule is capped at 1000 issues and
+  dependencies together, and one with more than 100 needs a server that
+  advertises `issues.batchApplyLarge`.
+
 - **`bd mol burn <wisp-molecule>` works on a workspace connected to a remote
   `bd serve` (`bd connect`).** It failed with `operation "RunInTransaction"
   not supported by the http backend`, because the wisps were deleted inside a
@@ -1964,8 +1984,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was refused; the `--dry-run` of `bd mol pour` and `bd mol wisp` from a
   stored proto missed variables used only in step text. On a remote backend
   the loader now reads every member below the root in full (one read per
-  member). A real `bd mol pour`, `bd mol bond` and `bd cook --persist`
-  are still refused over HTTP, because they need a client-side transaction.
+  member). `bd cook --persist` is still refused over HTTP, because it needs a
+  client-side transaction.
 
   `bd mol squash` also no longer needs a client-side transaction there. It
   previews the wisp deletion (a dry-run delete, so the 1000-id cap, a server
