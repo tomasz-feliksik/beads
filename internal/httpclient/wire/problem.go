@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/steveyegge/beads/internal/httpapi/apigen"
+	"github.com/steveyegge/beads/internal/types"
 	"github.com/steveyegge/beads/issueops"
 )
 
@@ -147,6 +148,26 @@ type ProblemError struct {
 	// in error text bound for logs and terminals.
 	CredentialSource string
 
+	// Challenge is the server's WWW-Authenticate challenge on a 401 (the Bearer
+	// one when it offered several), or nil when it sent none that parsed. Its
+	// values are server-controlled; Error renders only a sanitized error code
+	// and realm.
+	Challenge *Challenge
+
+	// Hint is the next step a final 401 suggests, from the provider
+	// (unauthenticatedHinter); "" when the provider has none to give, as an
+	// embedder's or a gateway's provider whose credential is not configured
+	// through bd's own settings.
+	Hint string
+
+	// NoCredential reports a 401 to a request that carried no Authorization
+	// header from a client with no credential provider, or with one that
+	// reports its credential's source and names none: nothing is configured
+	// for this server, which is a different fix from a credential it refused.
+	// A provider that authorizes some other way and cannot name a source
+	// leaves it false.
+	NoCredential bool
+
 	// RetryAfter is the server's Retry-After header, already bounded (see
 	// Options.MaxRetryAfter). Zero when the header was absent, unparseable or
 	// in the past.
@@ -160,6 +181,14 @@ type ProblemError struct {
 	IssueID           *string
 	BlockerID         *string
 	BlockerIsAncestor *bool
+
+	// Blockers carries the problem's `blockers` member, already projected onto
+	// the typed list a reconstructed *issueops.BlockedError holds. PRESENCE is
+	// the discriminator inside `not_claimable` — the local-blocker claim
+	// refusal carries it, the status's own not_claimable does not — the
+	// open_children precedent, so it is a pointer (an empty but present list
+	// still reads as present) and never a bare slice a zero value could fake.
+	Blockers *[]issueops.Blocker
 
 	// The compare-and-set guard's two sides, with `precondition_failed`. `param`
 	// says WHICH guard missed and these say what the request asked for and what
@@ -249,11 +278,15 @@ type ProblemError struct {
 	// Err is the canonical sentinel this code maps to. It is what Unwrap
 	// returns, so errors.Is and errors.As reach it.
 	Err error
+
+	// Server names the kind of server in the error text; "" is bd serve.
+	// A bdp client sets it (relabel), so its errors never say "bd serve".
+	Server string
 }
 
 func (e *ProblemError) Error() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s: bd serve at %s answered %d", e.Op, e.ServerURL, e.Status)
+	fmt.Fprintf(&b, "%s: %s at %s answered %d", e.Op, serverLabel(e.Server), e.ServerURL, e.Status)
 	if e.Code != "" {
 		fmt.Fprintf(&b, " %s", e.Code)
 	}
@@ -271,8 +304,21 @@ func (e *ProblemError) Error() string {
 	// rotate or fix (design D7). The server never says which of missing,
 	// malformed or unrecognized it was, and this does not guess — it reports only
 	// the client-side provenance of the credential it presented.
-	if e.Status == http.StatusUnauthorized && e.CredentialSource != "" {
-		fmt.Fprintf(&b, " (credential from %s)", e.CredentialSource)
+	if e.Status == http.StatusUnauthorized {
+		switch {
+		case e.CredentialSource != "":
+			fmt.Fprintf(&b, " (credential from %s)", e.CredentialSource)
+		case e.NoCredential:
+			fmt.Fprintf(&b, " (no credential configured for %s)", originOf(e.ServerURL))
+		}
+		// What the server said about it, sanitized: its error code and realm
+		// only (challengeEcho), then the one next step.
+		if echo := challengeEcho(e.Challenge); echo != "" {
+			fmt.Fprintf(&b, "; the server said %s", echo)
+		}
+		if e.Hint != "" {
+			fmt.Fprintf(&b, "; %s", e.Hint)
+		}
 	}
 	return b.String()
 }
@@ -280,8 +326,9 @@ func (e *ProblemError) Error() string {
 func (e *ProblemError) Unwrap() error { return e.Err }
 
 // Retryable reports whether the server said to come back. Only the 503 class
-// says so: an unknown 4xx is a client bug and every other 5xx is a fault the
-// same request will earn again.
+// says so: an unknown 4xx is a client bug, a 501 is an operation the server
+// does not support, and every other 5xx is a fault the same request will earn
+// again.
 func (e *ProblemError) Retryable() bool {
 	return e.Status == http.StatusServiceUnavailable ||
 		errors.Is(e.Err, ErrBusy) || errors.Is(e.Err, ErrDBUnavailable)
@@ -414,6 +461,7 @@ func mapProblem(t target, status int, header http.Header, body []byte, maxRetryA
 		IssueID:           stripControlRunesPtr(p.IssueId),
 		BlockerID:         stripControlRunesPtr(p.BlockerId),
 		BlockerIsAncestor: p.BlockerIsAncestor,
+		Blockers:          decodeBlockers(p.Blockers),
 		Since:             p.Since,
 		Floor:             p.Floor,
 		Head:              p.Head,
@@ -440,6 +488,9 @@ func mapProblem(t target, status int, header http.Header, body []byte, maxRetryA
 		DeclaredLater: p.DeclaredLater,
 	}
 	legacyRevisionFields(body, e)
+	if status == http.StatusUnauthorized {
+		e.Challenge = challengeFrom(header)
+	}
 
 	// The wrong-server arm, discriminated on REASON and taken BEFORE the code
 	// table. A project_mismatch is spelled invalid_argument on the wire, so the
@@ -622,7 +673,20 @@ var codeSentinel = map[string]func(*ProblemError, target) error{
 	"already_claimed": func(e *ProblemError, t target) error {
 		return claimConflict(e, t, issueops.ErrAlreadyClaimed)
 	},
+	// Member PRESENCE is the discriminator here as on not_closable: the
+	// local-blocker refusal carries `blockers` and is rebuilt as the typed
+	// BlockedError wrapping ErrClaimBlocked — the same typed error the
+	// embedded store's claim returns, force hint and all — where the
+	// status's own not_claimable carries `issue_status` and stays the
+	// ClaimConflictError below.
 	"not_claimable": func(e *ProblemError, t target) error {
+		if e.Blockers != nil {
+			return &issueops.BlockedError{
+				IssueID:  refusedIssueID(e, t),
+				Blockers: *e.Blockers,
+				Err:      issueops.ErrClaimBlocked,
+			}
+		}
 		return claimConflict(e, t, issueops.ErrNotClaimable)
 	},
 
@@ -767,6 +831,19 @@ func sentinelFor(e *ProblemError, t target) error {
 		return ErrUnauthenticated
 	case e.Status == http.StatusServiceUnavailable:
 		return ErrBusy
+	case e.Status == http.StatusNotImplemented:
+		// A 501 says the server cannot do what was asked, not that it failed
+		// at it, so it is the portable unsupported refusal a local backend
+		// returns for a request it cannot honor. A Beads Cloud cell sends one,
+		// coded "unsupported", for any write that carries expected_version:
+		// its backend keeps opaque revisions and cannot honor bd's. Read as
+		// ErrServerFault, an --if-revision write reported a plain failure
+		// rather than conditional_write_unsupported, so a caller could not
+		// stop sending the guard. A 501 with no problem code (from something
+		// in front of the server) maps here too; callers that must know
+		// whether the server itself refused check ProblemError.Code, as
+		// mol squash's remoteWriteRefused does.
+		return &issueops.ErrUnsupported{Op: e.Op, Backend: "http"}
 	case e.Status >= 500:
 		return ErrServerFault
 	case e.Status >= 400:
@@ -777,6 +854,30 @@ func sentinelFor(e *ProblemError, t target) error {
 		// unreachable arm — it fails as a server fault rather than as success.
 		return ErrServerFault
 	}
+}
+
+// decodeBlockers projects the problem's `blockers` member onto the typed list
+// a reconstructed *issueops.BlockedError carries, so a caller reads the same
+// typed error off a served refusal that the embedded store returns locally.
+// The ids and types are server-controlled strings like every other member
+// here, so both are stripped at the decode boundary; the TYPE member is
+// optional on the wire (an external blocker reports none) and absence stays an
+// empty DependencyType, which is the typed form's own "not reported". Nil
+// stays nil: the member's PRESENCE is what tells the two not_claimable
+// refusals apart, so an absent one must not become an empty list.
+func decodeBlockers(wire *[]apigen.Blocker) *[]issueops.Blocker {
+	if wire == nil {
+		return nil
+	}
+	out := make([]issueops.Blocker, 0, len(*wire))
+	for _, blocker := range *wire {
+		typed := issueops.Blocker{ID: stripControlRunes(blocker.Id)}
+		if blocker.Type != nil {
+			typed.Type = types.DependencyType(stripControlRunes(*blocker.Type))
+		}
+		out = append(out, typed)
+	}
+	return &out
 }
 
 // claimConflict rebuilds *issueops.ClaimConflictError from the two extension
@@ -830,13 +931,15 @@ func paramMember(param string) string {
 // caller's process for as long as it likes. A value past the bound is clamped
 // rather than dropped, because the server still meant "not immediately".
 //
-// Honoring it means bounding it and handing it to the caller — this layer never
-// sleeps and never resends. Half of this surface is non-idempotent custom-method
-// POSTs (claim, close, sweep, delete, the dependency writes), and a transport
-// that slept and resent one of those on a 503 would double-apply a write whose
-// first attempt may well have committed before the server ran out of slots.
-// Which 503s are safe to come back to is the dispatch layer's question, and it
-// is the layer that knows the answer.
+// Honoring it means bounding it and handing it to the caller — decoding a
+// problem never sleeps and never resends. Half of this surface is
+// non-idempotent custom-method POSTs (claim, close, sweep, delete, the
+// dependency writes), and a transport that slept and resent one of those on a
+// 503 would double-apply a write whose first attempt may well have committed
+// before the server ran out of slots. Which answers are safe to come back to is
+// decided where requests are sent: Client.Do resends a v0 write only after the
+// hosted gateway's not_forwarded refusal (NotForwarded), and the store's
+// dispatch and the handshake retry a replayable request (RetryRead).
 func retryAfter(header http.Header, max time.Duration) time.Duration {
 	raw := strings.TrimSpace(header.Get("Retry-After"))
 	if raw == "" {

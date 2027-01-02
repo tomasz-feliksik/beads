@@ -65,9 +65,8 @@ type createOpts struct {
 //     second and read back in digest order rather than list order;
 //   - two identical create-time comments collapse onto one row but are each
 //     journaled (DoltStore journals only inserted comments), and an explicit
-//     comment ID that is already stored fails with a duplicate-key error
-//     (DoltStore in 1.4.0 fails the same way unless the stored comment is
-//     identical, which it skips);
+//     comment ID that is already stored fails with a duplicate-key error where
+//     DoltStore skips it or names the issue that owns it;
 //   - on such a re-create, a batch dependency edge that already exists with a
 //     different type fails with DependencyTypeConflictError, and one with the
 //     same type but changed metadata or thread is rewritten, journaled and
@@ -216,57 +215,4 @@ func (t *txAdapter) refuseCrossPlane(ctx context.Context, id string, useWisp boo
 	default:
 		return fmt.Errorf("cannot create %q: check the %s table: %w", id, other, err)
 	}
-}
-
-// snapshotUnsetCreateIDs records which create-time ID fields the caller left
-// empty — Issue.ID, Dependency.IssueID, Comment.ID — the fields the create
-// engine mints in place; reset clears exactly those fields again. The flat
-// creates take the snapshot once, before uow.RunTx, and call reset as the
-// first statement of every attempt, so a replayed attempt mints again instead
-// of reading the rolled-back attempt's mints as caller-supplied ids.
-// Caller-supplied values are never captured, and nil entries are skipped.
-//
-// release/1.4.0 backport: main has this as issueops.SnapshotUnsetCreateIDs
-// (#8464), which this branch does not carry; the body is the same.
-func snapshotUnsetCreateIDs(issues []*types.Issue) (reset func()) {
-	var unset []*string
-	for _, issue := range issues {
-		if issue == nil {
-			continue
-		}
-		if issue.ID == "" {
-			unset = append(unset, &issue.ID)
-		}
-		for _, dep := range issue.Dependencies {
-			if dep != nil && dep.IssueID == "" {
-				unset = append(unset, &dep.IssueID)
-			}
-		}
-		for _, comment := range issue.Comments {
-			if comment != nil && comment.ID == "" {
-				unset = append(unset, &comment.ID)
-			}
-		}
-	}
-	return func() {
-		for _, field := range unset {
-			*field = ""
-		}
-	}
-}
-
-// resetCreateIDsIfRolledBack runs reset when err means the create's
-// transaction rolled back, and returns err unchanged. A nil error keeps the
-// filled IDs (the rows exist), and so does an error wrapping
-// storage.ErrCommitIndeterminate: the commit may have landed, so the IDs may
-// name real rows.
-//
-// release/1.4.0 backport: main has this as
-// issueops.ResetCreateIDsIfRolledBack (#8470), which this branch does not
-// carry; the body is the same.
-func resetCreateIDsIfRolledBack(err error, reset func()) error {
-	if err != nil && !errors.Is(err, storage.ErrCommitIndeterminate) && reset != nil {
-		reset()
-	}
-	return err
 }

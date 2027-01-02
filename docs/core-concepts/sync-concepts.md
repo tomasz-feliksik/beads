@@ -46,13 +46,17 @@ is skipped and exports only when a later eligible mutating command runs,
 or when you export explicitly. Without either, the file can lag the
 database indefinitely.
 
-On 1.4.0, refresh with `bd export -o .beads/issues.jsonl` or use
+On 1.4.0 and 1.4.1, refresh with `bd export -o .beads/issues.jsonl` or use
 `bd export -o <resolved-path>` if you've configured `export.path`.
 
 ## Hooks
 
-The pre-commit hook refreshes `.beads/issues.jsonl` when `export.auto=true`.
-That keeps the export current for tools, but it does not push Dolt history.
+The pre-commit hook refreshes `.beads/issues.jsonl` when `export.auto=true`
+**and** the commit stages at least one `.beads/` path — it never refreshes
+when the export file itself is staged for deletion. That keeps the export
+current for tools when a commit carries beads changes, but it does not push
+Dolt history, and it is not a substitute for the explicit refresh above
+when no beads path is staged.
 
 The post-merge and post-checkout hooks skip JSONL import when `sync.remote` is
 configured. For old projects with no Dolt remote, they may import JSONL as a

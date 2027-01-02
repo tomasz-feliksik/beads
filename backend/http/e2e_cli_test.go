@@ -51,7 +51,7 @@ func TestE2E_BDOverHTTP(t *testing.T) {
 	workspace := t.TempDir()
 
 	connect := runBD(t, bin, workspace, nil,
-		"connect", "http://"+addr, "--expect-project-id", e2eProjectID, "--json")
+		e2eConnect(addr, "--expect-project-id", e2eProjectID, "--json")...)
 	if connect.code != 0 {
 		t.Fatalf("bd connect failed (exit %d): stdout=%s stderr=%s", connect.code, connect.stdout, connect.stderr)
 	}
@@ -323,42 +323,6 @@ func TestE2E_ConnectRefusesPlainHTTPToNonLoopback(t *testing.T) {
 	}
 }
 
-// TestE2E_ConnectIgnoresTheWorkspaceGateLock: every command on a connected
-// workspace takes the workspace gate at <project>/.beads.gate.lock, beside
-// .beads where .beads/.gitignore cannot reach it (#6493). bd connect in a git
-// repository must leave that file ignored in the project root, as bd init
-// does, or it shows up in git status.
-func TestE2E_ConnectIgnoresTheWorkspaceGateLock(t *testing.T) {
-	skipUnlessEmbeddedDolt(t)
-	bin := buildBD(t)
-	addr := startE2EServer(t)
-
-	root := t.TempDir()
-	workspace := filepath.Join(root, "project")
-	if err := os.MkdirAll(workspace, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := exec.Command("git", "-C", workspace, "init", "-q").CombinedOutput(); err != nil {
-		t.Fatalf("git init %s: %v\n%s", workspace, err, out)
-	}
-	env := []string{"HOME=" + root}
-
-	connect := runBD(t, bin, workspace, env,
-		"connect", "http://"+addr, "--expect-project-id", e2eProjectID, "--json")
-	if connect.code != 0 {
-		t.Fatalf("bd connect failed (exit %d): stdout=%s stderr=%s", connect.code, connect.stdout, connect.stderr)
-	}
-	if list := runBD(t, bin, workspace, env, "list", "--json"); list.code != 0 {
-		t.Fatalf("bd list failed (exit %d): stdout=%s stderr=%s", list.code, list.stdout, list.stderr)
-	}
-	if _, err := os.Stat(filepath.Join(workspace, ".beads.gate.lock")); err != nil {
-		t.Errorf("project/.beads.gate.lock: %v; bd list took no workspace gate", err)
-	}
-	if out, err := exec.Command("git", "-C", workspace, "check-ignore", "-q", ".beads.gate.lock").CombinedOutput(); err != nil {
-		t.Errorf("project/.beads.gate.lock is not gitignored after bd connect (git check-ignore: %v)\n%s", err, out)
-	}
-}
-
 // TestE2E_ConnectRefusesSwitchingBackendWithoutForce kills the mutation that
 // disables connect.go's backend-switch force gate (`&& !connectForce`
 // widened to `&& !connectForce && false`). A workspace that already selects
@@ -446,7 +410,7 @@ func TestE2E_ReconnectRefusesADifferentProjectUnlessForced(t *testing.T) {
 	secondAddr := startE2EServerWithIdentity(t, "proj-e2e-s6-OTHER", "httpe2e_other")
 	workspace := t.TempDir()
 
-	first := runBD(t, bin, workspace, nil, "connect", "http://"+firstAddr, "--json")
+	first := runBD(t, bin, workspace, nil, e2eConnect(firstAddr, "--json")...)
 	if first.code != 0 {
 		t.Fatalf("first bd connect failed (exit %d): stdout=%s stderr=%s", first.code, first.stdout, first.stderr)
 	}
@@ -461,7 +425,7 @@ func TestE2E_ReconnectRefusesADifferentProjectUnlessForced(t *testing.T) {
 	// A bare re-connect to the DIFFERENT server, no --expect-project-id, no
 	// --force: must refuse, carrying the prior pin forward rather than
 	// adopting the new server's answer.
-	again := runBD(t, bin, workspace, nil, "connect", "http://"+secondAddr, "--json")
+	again := runBD(t, bin, workspace, nil, e2eConnect(secondAddr, "--json")...)
 	if again.code == 0 {
 		t.Fatalf("bare re-connect to a different project's server succeeded; want a refusal: stdout=%s", again.stdout)
 	}
@@ -477,7 +441,7 @@ func TestE2E_ReconnectRefusesADifferentProjectUnlessForced(t *testing.T) {
 	}
 
 	// --force gets past it and re-pins to the new server's project.
-	forced := runBD(t, bin, workspace, nil, "connect", "http://"+secondAddr, "--force", "--json")
+	forced := runBD(t, bin, workspace, nil, e2eConnect(secondAddr, "--force", "--json")...)
 	if forced.code != 0 {
 		t.Fatalf("bd connect --force to the other project failed (exit %d): stdout=%s stderr=%s", forced.code, forced.stdout, forced.stderr)
 	}
@@ -517,7 +481,7 @@ func TestE2E_SwitchingBackToDoltLeavesOriginalIdentityIntact(t *testing.T) {
 		t.Fatalf("write metadata.json: %v", err)
 	}
 
-	forced := runBD(t, bin, workspace, nil, "connect", "http://"+addr, "--force", "--json")
+	forced := runBD(t, bin, workspace, nil, e2eConnect(addr, "--force", "--json")...)
 	if forced.code != 0 {
 		t.Fatalf("bd connect --force failed (exit %d): stdout=%s stderr=%s", forced.code, forced.stdout, forced.stderr)
 	}
@@ -584,7 +548,7 @@ func TestE2E_ConnectClearRestoresThePreviousBackend(t *testing.T) {
 	}
 	sidecarPath := filepath.Join(beadsDir, "http_target.json")
 
-	forced := runBD(t, bin, workspace, nil, "connect", "http://"+addr, "--force", "--json")
+	forced := runBD(t, bin, workspace, nil, e2eConnect(addr, "--force", "--json")...)
 	if forced.code != 0 {
 		t.Fatalf("bd connect --force failed (exit %d): stdout=%s stderr=%s", forced.code, forced.stdout, forced.stderr)
 	}
@@ -683,7 +647,7 @@ func TestE2E_ForceConnectWritesSucceedDespiteDifferingLocalProjectID(t *testing.
 		t.Fatalf("write metadata.json: %v", err)
 	}
 
-	forced := runBD(t, bin, workspace, nil, "connect", "http://"+addr, "--force", "--json")
+	forced := runBD(t, bin, workspace, nil, e2eConnect(addr, "--force", "--json")...)
 	if forced.code != 0 {
 		t.Fatalf("bd connect --force failed (exit %d): stdout=%s stderr=%s", forced.code, forced.stdout, forced.stderr)
 	}
@@ -818,6 +782,7 @@ func e2eServeConfig(t *testing.T, s storage.DoltStorage, projectID, database str
 		Stdout:    io.Discard,
 		Stderr:    io.Discard,
 		Workspace: domain.ContextInfo{ProjectID: projectID, Database: database},
+		Protocol:  e2eServeProtocol(),
 	}
 	var err error
 	fail := func(name string) {

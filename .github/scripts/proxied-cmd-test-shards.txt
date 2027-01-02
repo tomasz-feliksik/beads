@@ -66,6 +66,7 @@
 34 5 TestProxiedServerOutageReconnectAcceptanceMatrix
 34 5 TestProxiedServerUpdate3
 34 5 TestServerModeDeferAutoWake
+34 5 TestServerModeServeProxyGoesWithServe
 
 34 6 TestProxiedServerPing
 34 6 TestProxiedServerQuick
@@ -185,6 +186,7 @@
 34 20 TestProxiedServerPriority
 34 20 TestProxiedServerSecureRootRefusesOtherModes
 34 20 TestProxiedServerShow2B
+34 20 TestProxiedServerShowHead
 34 20 TestProxiedServerWispGC
 34 20 TestServerModeSharedServeGlobalReportsTheServedDatabase
 
@@ -198,6 +200,7 @@
 34 21 TestProxiedServerUnclaimIfAssigneeParity
 
 34 22 TestProxiedServerGateCreateInheritsRepoMetadata
+34 22 TestProxiedServerProxyKeepsItsLifecycle
 34 22 TestProxiedServerRecomputeBlocked
 34 22 TestProxiedServerServeEdgeCounts
 34 22 TestProxiedServerTag
@@ -276,11 +279,16 @@
 34 31 TestProxiedServerIfRevisionGuardClose
 34 31 TestProxiedServerMolBond
 
+34 32 TestProxiedServerAssigneeHiddenEmptyClears
+34 32 TestProxiedServerClaimPathsJournalSidecar
 34 32 TestProxiedServerCleanDatabasesPurgeDropped
 34 32 TestProxiedServerConfigConcurrent
+34 32 TestProxiedServerDatabaseFlagForeignProjectIdentity
 34 32 TestProxiedServerDepB
+34 32 TestProxiedServerDoltDropDatabase
 34 32 TestProxiedServerRootPasswordOptInOnAnOlderStore
 34 32 TestProxiedServerServeStreamsTheJournalItIsWriting
+34 32 TestProxiedServerServeSurvivesProxyIdleGap
 34 32 TestProxiedServerServeUpdateClaim
 34 32 TestProxiedServerStorageClass
 

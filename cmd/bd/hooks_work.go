@@ -86,10 +86,12 @@ type hookWork struct {
 
 // bdHookWork is the hook child `bd <args>`, started the way every hook lane
 // starts its bd: from the project root (exportSubprocessDir) and with the hook
-// marker kept in its environment (hookSubprocessEnv).
+// marker kept in its environment (hookSubprocessEnv). The child is this bd, not
+// PATH's: an older bd earlier on git's PATH cannot open the database this one
+// wrote (GH#5922).
 func bdHookWork(beadsDir string, args ...string) hookWork {
 	return hookWork{
-		path: "bd",
+		path: hookSubprocessBinary(),
 		args: args,
 		dir:  exportSubprocessDir(beadsDir),
 		env:  hookSubprocessEnv(os.Environ()),

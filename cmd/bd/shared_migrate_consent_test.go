@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"os"
 	"regexp"
@@ -77,18 +78,83 @@ func TestNoticeSharedMigrateRefusalPerDecision(t *testing.T) {
 	// this code.
 	pinJSONOutput(t, false)
 
+	// dataBehindAbsent is what a data-behind notice must never print: any
+	// forced migrate, the push that follows one, or the designated-migrator
+	// framing that leads to both. On this stop that recipe IS the #6575
+	// wedge — the forced migrate lands while the clone is still behind and the
+	// push is then rejected as a non-fast-forward.
+	dataBehindAbsent := []string{"--force", "bd dolt push", "designated migrator", "bd migrate"}
+
 	for _, tt := range []struct {
+		name     string
 		decision string
-		want     string
-		absent   string
+		// pullFF, reason and shared shape the refusal: whether an adopt-ff
+		// remote is at this binary's latest, why the smart gate fell back
+		// (data-behind is the one empty-Decision stop with its own remedy),
+		// and whether it came from a shared store.
+		pullFF bool
+		reason string
+		shared bool
+		want   []string
+		absent []string
 	}{
-		{decision: "shared-no-remote", want: "bd migrate schema"},
-		{decision: "adopt", want: "bd bootstrap", absent: "bd migrate schema"},
-		{decision: "adopt-ff", want: "bd bootstrap", absent: "bd migrate schema"},
-		{decision: "fork-skew", want: "bd doctor", absent: "bd migrate schema"},
-		{decision: "", want: "bd migrate", absent: "bd migrate schema"},
+		{decision: "shared-no-remote", want: []string{"bd migrate schema"}},
+		// The plain adopt stop: this bd could not confirm a fast-forward, so
+		// its pull stops on the same refusal, and bd bootstrap never replaces
+		// an existing database. The pull that adopts it is the older
+		// release's, as the stop's own block says, and no release is named by
+		// number.
+		{decision: "adopt", want: []string{"'<older bd> dolt pull'", "the bd release this clone was upgraded from"}, absent: []string{"bd bootstrap", "bd migrate schema", "'bd dolt pull'", "dolt.local-only", "1.4.x"}},
+		// gastownhall/beads#8974: where the pull fast-forwards to the remote
+		// (the remote is at latest), it is the adopt; bd bootstrap never
+		// replaces an existing database. Short of latest this bd's pull
+		// stops on the same refusal, so the notice names the older release's
+		// pull, which fast-forwards the clone.
+		{name: "adopt-ff at latest", decision: "adopt-ff", pullFF: true, want: []string{"'bd dolt pull'"}, absent: []string{"bd migrate schema", "bd bootstrap"}},
+		{decision: "adopt-ff", want: []string{"'<older bd> dolt pull'", "the bd release this clone was upgraded from"}, absent: []string{"bd migrate schema", "bd bootstrap", "'bd dolt pull'", "dolt.local-only"}},
+		{decision: "fork-skew", want: []string{"bd doctor"}, absent: []string{"bd migrate schema"}},
+		// gastownhall/beads#8975: the blunt stop names the designated
+		// migrator's forced two-word verb and the push, with the condition
+		// that picks it. Not the bare `bd migrate`, which only refuses here,
+		// nor the bare two-word verb, whose consent is never read with a
+		// remote configured. gastownhall/beads#8974: every other clone adopts
+		// with the pull.
+		{
+			decision: "",
+			want:     []string{"designated migrator", "'" + schema.SharedConsentCommandForced + "'", "'bd dolt push'", "'bd dolt pull'"},
+			absent:   []string{"'bd migrate'", "'" + schema.SharedConsentCommand + "'", "bd migrate --force"},
+		},
+		// With the smart gate opted out the pull cannot adopt.
+		{
+			name:     "blunt stop, smart gate opted out",
+			decision: "",
+			reason:   "opted-out",
+			want:     []string{"designated migrator", "'" + schema.SharedConsentCommandForced + "'"},
+			absent:   []string{"bd dolt pull"},
+		},
+		// The #6575 data-behind stop also has an empty Decision, but its only
+		// remedy is the pull. The read that prints this notice succeeds, so
+		// the stop's own block (with its "Do NOT use ... --force") may never
+		// be shown: the notice alone has to get it right, on a shared store
+		// and off one.
+		{
+			name:   "data-behind",
+			reason: "data-behind",
+			want:   []string{"behind its remote", "'" + schema.DataBehindRemedyCommand + "'", "#6575"},
+			absent: dataBehindAbsent,
+		},
+		{
+			name:   "data-behind, shared store",
+			reason: "data-behind",
+			shared: true,
+			want:   []string{"behind its remote", "'" + schema.DataBehindRemedyCommand + "'", "#6575"},
+			absent: dataBehindAbsent,
+		},
 	} {
-		name := tt.decision
+		name := tt.name
+		if name == "" {
+			name = tt.decision
+		}
 		if name == "" {
 			name = "blunt stop"
 		}
@@ -96,15 +162,19 @@ func TestNoticeSharedMigrateRefusalPerDecision(t *testing.T) {
 			out := captureNoticeStderr(t, func() {
 				noticeSharedMigrateRefusal(&schema.RemoteMigrateGateError{
 					CurrentVersion: 65, LatestVersion: 66, Pending: 1,
-					Decision: tt.decision,
+					Decision: tt.decision, PullFastForwards: tt.pullFF, FallbackReason: tt.reason, Shared: tt.shared,
 				})
 			})
-			if !strings.Contains(out, tt.want) {
-				t.Errorf("notice for %q missing %q:\n%s", tt.decision, tt.want, out)
+			for _, want := range tt.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("notice for %q missing %q:\n%s", tt.decision, want, out)
+				}
 			}
-			if tt.absent != "" && strings.Contains(out, tt.absent) {
-				t.Errorf("notice for %q must not prescribe %q (the verb does not unlock this arm):\n%s",
-					tt.decision, tt.absent, out)
+			for _, absent := range tt.absent {
+				if strings.Contains(out, absent) {
+					t.Errorf("notice for %q must not prescribe %q (the verb does not unlock this arm):\n%s",
+						tt.decision, absent, out)
+				}
 			}
 			// Coming from bd 1.3.x every issue read needs arrival_seq
 			// (0073), so no arm may promise reads keep working meanwhile.
@@ -144,6 +214,151 @@ func TestNoticeSharedMigrateRefusalPerDecision(t *testing.T) {
 		}
 	})
 
+	t.Run("global flag aims the data-behind pull at the global database", func(t *testing.T) {
+		orig := globalFlag
+		globalFlag = true
+		defer func() { globalFlag = orig }()
+		out := captureNoticeStderr(t, func() {
+			noticeSharedMigrateRefusal(&schema.RemoteMigrateGateError{
+				CurrentVersion: 65, LatestVersion: 66, Pending: 1,
+				FallbackReason: "data-behind", Shared: true,
+			})
+		})
+		if want := "'" + schema.DataBehindRemedyCommand + " --global'"; !strings.Contains(out, want) {
+			t.Errorf("data-behind notice under --global must name %s:\n%s", want, out)
+		}
+		if strings.Contains(out, "--force") {
+			t.Errorf("data-behind notice under --global names a forced migrate:\n%s", out)
+		}
+	})
+
+	t.Run("global flag aims the adopting pull at the global database", func(t *testing.T) {
+		orig := globalFlag
+		globalFlag = true
+		defer func() { globalFlag = orig }()
+		for name, refusal := range map[string]*schema.RemoteMigrateGateError{
+			"blunt":    {CurrentVersion: 65, LatestVersion: 66, Pending: 1},
+			"adopt-ff": {CurrentVersion: 65, LatestVersion: 66, Pending: 1, Decision: "adopt-ff", PullFastForwards: true},
+		} {
+			out := captureNoticeStderr(t, func() { noticeSharedMigrateRefusal(refusal) })
+			if want := "'" + globalPullCommand + "'"; !strings.Contains(out, want) {
+				t.Errorf("%s notice under --global must name %s:\n%s", name, want, out)
+			}
+		}
+	})
+
+	// gastownhall/beads#8974: under dolt.local-only a plain pull fetches
+	// nothing, so the adopting notice names the pull that syncs anyway, aimed
+	// at the global database under --global. Not `bd config unset`: it opens
+	// the store the refusal blocks.
+	t.Run("local-only names the pull that syncs anyway", func(t *testing.T) {
+		for _, global := range []bool{false, true} {
+			orig := globalFlag
+			globalFlag = global
+			want := "'" + schema.LocalOnlyPullCommand + "'"
+			if global {
+				want = "'" + schema.LocalOnlyPullCommand + " --global'"
+			}
+			for name, refusal := range map[string]*schema.RemoteMigrateGateError{
+				"blunt":    {CurrentVersion: 65, LatestVersion: 66, Pending: 1, RemoteSyncDisabled: true},
+				"adopt-ff": {CurrentVersion: 65, LatestVersion: 66, Pending: 1, Decision: "adopt-ff", PullFastForwards: true, RemoteSyncDisabled: true},
+			} {
+				out := captureNoticeStderr(t, func() { noticeSharedMigrateRefusal(refusal) })
+				for _, w := range []string{want, "dolt.local-only=true"} {
+					if !strings.Contains(out, w) {
+						t.Errorf("%s notice under dolt.local-only (--global=%v) is missing %q:\n%s", name, global, w, out)
+					}
+				}
+				if strings.Contains(out, "bd config") {
+					t.Errorf("%s notice prescribes a bd config command, which opens the store the refusal blocks:\n%s", name, out)
+				}
+			}
+			globalFlag = orig
+		}
+		for name, refusal := range map[string]*schema.RemoteMigrateGateError{
+			"remote sync on":       {CurrentVersion: 65, LatestVersion: 66, Pending: 1},
+			"smart gate opted out": {CurrentVersion: 65, LatestVersion: 66, Pending: 1, FallbackReason: "opted-out", RemoteSyncDisabled: true},
+		} {
+			out := captureNoticeStderr(t, func() { noticeSharedMigrateRefusal(refusal) })
+			if strings.Contains(out, "dolt.local-only") {
+				t.Errorf("%s: the notice names dolt.local-only though it does not adopt by pulling:\n%s", name, out)
+			}
+		}
+		// The adopt-ff stop short of latest adopts with the older release's
+		// pull, which reads dolt.local-only too, so it carries the override.
+		short := &schema.RemoteMigrateGateError{CurrentVersion: 65, LatestVersion: 66, Pending: 1, Decision: "adopt-ff", RemoteSyncDisabled: true}
+		out := captureNoticeStderr(t, func() { noticeSharedMigrateRefusal(short) })
+		for _, w := range []string{"'BD_DOLT_LOCAL_ONLY=false <older bd> dolt pull'", "dolt.local-only=true"} {
+			if !strings.Contains(out, w) {
+				t.Errorf("adopt-ff short of latest under dolt.local-only: the notice is missing %q:\n%s", w, out)
+			}
+		}
+	})
+
+	// The plain adopt stop's pull is the older release's: under
+	// dolt.local-only it carries the override the stop's block names, under
+	// --global the flag, and from a proxied-server workspace it runs on the
+	// server host.
+	t.Run("plain adopt names the older release's pull", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			global       bool
+			refusal      *schema.RemoteMigrateGateError
+			want, absent []string
+		}{
+			{
+				name:    "local-only",
+				refusal: &schema.RemoteMigrateGateError{CurrentVersion: 65, LatestVersion: 66, Pending: 1, Decision: "adopt", RemoteSyncDisabled: true},
+				want:    []string{"'BD_DOLT_LOCAL_ONLY=false <older bd> dolt pull'", "dolt.local-only=true"},
+				absent:  []string{"bd bootstrap", "bd config"},
+			},
+			{
+				name:    "global",
+				global:  true,
+				refusal: &schema.RemoteMigrateGateError{CurrentVersion: 65, LatestVersion: 66, Pending: 1, Decision: "adopt"},
+				want:    []string{"'<older bd> dolt pull --global'"},
+				absent:  []string{"bd bootstrap"},
+			},
+			{
+				name:    "proxied-server",
+				refusal: &schema.RemoteMigrateGateError{CurrentVersion: 65, LatestVersion: 66, Pending: 1, Decision: "adopt", Proxied: true, RemoteSyncDisabled: true},
+				want:    []string{"'<older bd> dolt pull'", "server host", "refuses it"},
+				absent:  []string{"bd bootstrap", "BD_DOLT_LOCAL_ONLY"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				orig := globalFlag
+				globalFlag = tc.global
+				defer func() { globalFlag = orig }()
+				out := captureNoticeStderr(t, func() { noticeSharedMigrateRefusal(tc.refusal) })
+				for _, w := range tc.want {
+					if !strings.Contains(out, w) {
+						t.Errorf("notice is missing %q:\n%s", w, out)
+					}
+				}
+				for _, a := range tc.absent {
+					if strings.Contains(out, a) {
+						t.Errorf("notice names %q:\n%s", a, out)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("global flag names the forced global verb on the blunt stop", func(t *testing.T) {
+		orig := globalFlag
+		globalFlag = true
+		defer func() { globalFlag = orig }()
+		out := captureNoticeStderr(t, func() {
+			noticeSharedMigrateRefusal(&schema.RemoteMigrateGateError{
+				CurrentVersion: 65, LatestVersion: 66, Pending: 1,
+			})
+		})
+		if !strings.Contains(out, "'"+schema.SharedConsentCommandForcedGlobal+"'") {
+			t.Errorf("blunt notice under --global must name %q:\n%s", schema.SharedConsentCommandForcedGlobal, out)
+		}
+	})
+
 	t.Run("an untyped error prints nothing", func(t *testing.T) {
 		out := captureNoticeStderr(t, func() { noticeSharedMigrateRefusal(io.EOF) })
 		if out != "" {
@@ -154,10 +369,10 @@ func TestNoticeSharedMigrateRefusalPerDecision(t *testing.T) {
 
 // TestSharedRefusalPrescribesAWorkingVerb closes the loop the review flagged:
 // the shared-store refusal names a command, and that command must actually run
-// wherever the refusal can appear. In proxied-server mode `bd migrate schema`
-// used to hard-refuse, so the only remedy the gate offered there was a dead
-// end — worse, the root pre-run would have consumed the consent on the open
-// before RunE ever printed "not supported".
+// wherever the refusal can appear. Off the proxy that is the bare
+// `bd migrate schema`. In proxied-server mode the front door refuses the bare
+// verb unless --force (gastownhall/beads#6656), so there the refusal has to
+// prescribe the forced verb, and that verb has to get past the front door.
 //
 // The pairing is checked structurally rather than by driving a proxied
 // workspace: the command the gate prescribes IS SharedConsentCommand, and the
@@ -188,6 +403,80 @@ func TestSharedRefusalPrescribesAWorkingVerb(t *testing.T) {
 	if !isSchemaMigrateVerb(migrateSchemaCmd) {
 		t.Fatal("the command the gate prescribes must be the one that grants consent")
 	}
+
+	t.Run("proxied", func(t *testing.T) {
+		proxied := *refusal
+		proxied.Proxied = true
+		if got := proxied.EscapeHint(); got != schema.SharedConsentCommandForced {
+			t.Fatalf("EscapeHint = %q, want %q", got, schema.SharedConsentCommandForced)
+		}
+		opts := proxied.Options()
+		if len(opts) != 1 || len(opts[0].Commands) != 1 || opts[0].Commands[0] != schema.SharedConsentCommandForced {
+			t.Fatalf("Options = %+v, want the single %q remedy", opts, schema.SharedConsentCommandForced)
+		}
+
+		// The prescribed command, parsed the way the CLI would, gets past the
+		// proxied front door on every topology; the bare verb does not.
+		for _, topology := range allProxiedTopologies {
+			for _, tc := range []struct {
+				command string
+				passes  bool
+			}{
+				{schema.SharedConsentCommandForced, true},
+				{schema.SharedConsentCommand, false},
+			} {
+				t.Run(string(topology)+"/"+tc.command, func(t *testing.T) {
+					args := strings.Fields(strings.TrimPrefix(tc.command, "bd "))
+					target, flagArgs, err := rootCmd.Find(args)
+					if err != nil || target != migrateSchemaCmd {
+						t.Fatalf("%q resolves to %v (%v), want migrate schema", tc.command, target, err)
+					}
+					setMigrateSchemaForce(t, "")
+					if err := target.ParseFlags(flagArgs); err != nil {
+						t.Fatalf("parse %q: %v", tc.command, err)
+					}
+					_, _, err = runProxyRegistryGate(t, target, topology)
+					if passes := err == nil; passes != tc.passes {
+						t.Errorf("%q on %s: front door err = %v, want passes=%v", tc.command, topology, err, tc.passes)
+					}
+				})
+			}
+		}
+
+		// Under --global both channels name the forced global verb, not the
+		// bare global one the front door would refuse.
+		origGlobal := globalFlag
+		globalFlag = true
+		t.Cleanup(func() { globalFlag = origGlobal })
+
+		var hint bytes.Buffer
+		printGlobalDatabaseConsentHint(&hint, &proxied)
+		if !strings.Contains(hint.String(), schema.SharedConsentCommandForcedGlobal) {
+			t.Errorf("--global hint must name %q:\n%s", schema.SharedConsentCommandForcedGlobal, hint.String())
+		}
+
+		stdioMutex.Lock()
+		_, stderr := captureStdio(t, func() { handleRemoteMigrateGateJSON(&proxied) })
+		stdioMutex.Unlock()
+		var parsed struct {
+			Gate struct {
+				Expected string `json:"expected"`
+				Options  []struct {
+					Commands []string `json:"commands"`
+				} `json:"options"`
+			} `json:"remote_migrate_gate"`
+		}
+		if err := json.Unmarshal([]byte(stderr), &parsed); err != nil {
+			t.Fatalf("gate JSON: %v\n%s", err, stderr)
+		}
+		if !strings.Contains(parsed.Gate.Expected, schema.SharedConsentCommandForcedGlobal) {
+			t.Errorf("expected = %q, want the forced --global verb %q", parsed.Gate.Expected, schema.SharedConsentCommandForcedGlobal)
+		}
+		if opts := parsed.Gate.Options; len(opts) != 1 || len(opts[0].Commands) != 1 ||
+			opts[0].Commands[0] != schema.SharedConsentCommandForcedGlobal {
+			t.Errorf("options = %+v, want the single %q command", opts, schema.SharedConsentCommandForcedGlobal)
+		}
+	})
 }
 
 // TestPrintGlobalDatabaseConsentHint pins the one fact the gate's own block
@@ -229,6 +518,61 @@ func TestPrintGlobalDatabaseConsentHint(t *testing.T) {
 	if !strings.Contains(behind.String(), schema.SharedConsentCommandForcedGlobal) {
 		t.Errorf("the shared data-behind hint must name %q:\n%s",
 			schema.SharedConsentCommandForcedGlobal, behind.String())
+	}
+
+	// The blunt remote-backed stop's migrate step is the designated
+	// migrator's forced verb (gastownhall/beads#8975), for the same reason.
+	var blunt bytes.Buffer
+	printGlobalDatabaseConsentHint(&blunt, &schema.RemoteMigrateGateError{
+		CurrentVersion: 66, LatestVersion: 67, Pending: 1,
+		FallbackReason: "shared-store", Shared: true,
+	})
+	if !strings.Contains(blunt.String(), schema.SharedConsentCommandForcedGlobal) {
+		t.Errorf("the blunt remote-backed hint must name %q:\n%s",
+			schema.SharedConsentCommandForcedGlobal, blunt.String())
+	}
+
+	// A remedy that includes a pull — the data-behind stop, and the adopt
+	// routes (gastownhall/beads#8974) — needs the pull aimed at the global
+	// database too: --global points the pull's open there.
+	for name, refusal := range map[string]*schema.RemoteMigrateGateError{
+		"data-behind": {CurrentVersion: 66, LatestVersion: 67, Pending: 1, FallbackReason: "data-behind", Shared: true},
+		"blunt":       {CurrentVersion: 66, LatestVersion: 67, Pending: 1, FallbackReason: "shared-store", Shared: true},
+		"adopt-ff":    {CurrentVersion: 66, LatestVersion: 67, Pending: 1, Decision: "adopt-ff", PullFastForwards: true, Shared: true},
+	} {
+		var hint bytes.Buffer
+		printGlobalDatabaseConsentHint(&hint, refusal)
+		if !strings.Contains(hint.String(), globalPullCommand) {
+			t.Errorf("%s: the --global hint must name %q:\n%s", name, globalPullCommand, hint.String())
+		}
+	}
+	// Under dolt.local-only the adopting pull is the one that syncs anyway.
+	for name, refusal := range map[string]*schema.RemoteMigrateGateError{
+		"blunt":    {CurrentVersion: 66, LatestVersion: 67, Pending: 1, FallbackReason: "shared-store", Shared: true, RemoteSyncDisabled: true},
+		"adopt-ff": {CurrentVersion: 66, LatestVersion: 67, Pending: 1, Decision: "adopt-ff", PullFastForwards: true, Shared: true, RemoteSyncDisabled: true},
+	} {
+		var hint bytes.Buffer
+		printGlobalDatabaseConsentHint(&hint, refusal)
+		if !strings.Contains(hint.String(), globalLocalOnlyPullCommand) {
+			t.Errorf("%s under dolt.local-only: the --global hint must name %q:\n%s", name, globalLocalOnlyPullCommand, hint.String())
+		}
+	}
+	// The plain adopt stop, and the adopt-ff stop short of latest, adopt with
+	// the older release's pull, so under --global the hint names that pull
+	// with the flag, never the migrate step their blocks forbid.
+	for name, refusal := range map[string]*schema.RemoteMigrateGateError{
+		"plain adopt":                     {CurrentVersion: 66, LatestVersion: 67, Pending: 1, Decision: "adopt", Shared: true},
+		"plain adopt, proxied-server":     {CurrentVersion: 66, LatestVersion: 67, Pending: 1, Decision: "adopt", Shared: true, Proxied: true},
+		"adopt-ff short of latest":        {CurrentVersion: 66, LatestVersion: 67, Pending: 1, Decision: "adopt-ff", Shared: true},
+		"plain adopt, dolt.local-only":    {CurrentVersion: 66, LatestVersion: 67, Pending: 1, Decision: "adopt", RemoteSyncDisabled: true},
+		"adopt-ff short, dolt.local-only": {CurrentVersion: 66, LatestVersion: 67, Pending: 1, Decision: "adopt-ff", RemoteSyncDisabled: true},
+	} {
+		var hint bytes.Buffer
+		printGlobalDatabaseConsentHint(&hint, refusal)
+		want := "\n        " + refusal.OlderReleasePull() + " --global\n"
+		if !strings.Contains(hint.String(), want) || strings.Contains(hint.String(), "bd migrate schema") {
+			t.Errorf("%s: the --global hint must name %q and no migrate step:\n%s", name, want, hint.String())
+		}
 	}
 }
 
@@ -368,4 +712,171 @@ func TestDataBehindSharedConsentCommandUnlocks(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestBluntRemoteRefusalMigrateCommandUnlocks is the executing twin for the
+// blunt remote-backed stop's designated-migrator option
+// (gastownhall/beads#8975). That option used to name `bd migrate --force`,
+// which runs in server and embedded mode but which the proxied front door
+// refuses; it now names the two-word forced verb. The prescribed command is
+// taken from Options() and run through the same consent path the root
+// pre-run takes, so the option cannot name a command that leaves the
+// remote-backed shared store refused.
+func TestBluntRemoteRefusalMigrateCommandUnlocks(t *testing.T) {
+	blunt := &schema.RemoteMigrateGateError{
+		CurrentVersion: 66, LatestVersion: 67, Pending: 1,
+		FallbackReason: "shared-store", Shared: true,
+	}
+	opts := blunt.Options()
+	if len(opts) != 2 || opts[0].ID != "migrate" || len(opts[0].Commands) != 2 {
+		t.Fatalf("Options() = %+v, want the migrate option (migrate, push) first", opts)
+	}
+	prescribed := opts[0].Commands[0]
+	if prescribed != schema.SharedConsentCommandForced {
+		t.Fatalf("the designated-migrator option names %q, want %q", prescribed, schema.SharedConsentCommandForced)
+	}
+	if err := runPrescribedConsent(t, prescribed); err != nil {
+		t.Fatalf("the gate prescribes %q to the designated migrator, but running its consent path still refuses: %v",
+			prescribed, err)
+	}
+	if !strings.Contains(blunt.UserMessage(), "\n        "+prescribed+"\n") {
+		t.Errorf("UserMessage does not name the prescribed command %q:\n%s", prescribed, blunt.UserMessage())
+	}
+}
+
+// pinProxiedServerGlobals makes usesProxiedServer() answer `on` from the
+// package globals for the rest of the test, so a leak from an earlier test
+// cannot decide which verb a renderer prescribes.
+func pinProxiedServerGlobals(t *testing.T, on bool) {
+	t.Helper()
+	origGlobals, origProxied := testModeUseGlobals, proxiedServerMode
+	testModeUseGlobals, proxiedServerMode = true, on
+	t.Cleanup(func() { testModeUseGlobals, proxiedServerMode = origGlobals, origProxied })
+}
+
+// TestNoticeSharedMigrateRefusalProxiedPrescribesTheForcedVerb pins the
+// version-bump notice's shared-no-remote remedy on proxied workspaces
+// (gastownhall/beads#6656): the bare `bd migrate schema` is refused there
+// unless --force, so the notice names the forced verb and the co-resident
+// client-stop precondition. The branch is defensive: the notice's only
+// caller, autoMigrateOnVersionBump, returns before any open on a
+// proxied-server workspace, so this calls the notice directly. The
+// dolt.NewFromConfig open that caller uses never sets the gate's Proxied
+// marker, so the workspace's own proxied mode counts too. Off the proxy the
+// bare verb stays.
+func TestNoticeSharedMigrateRefusalProxiedPrescribesTheForcedVerb(t *testing.T) {
+	pinJSONOutput(t, false)
+	for _, tt := range []struct {
+		name          string
+		gateProxied   bool
+		workspaceProx bool
+		global        bool
+		want          string
+		proxied       bool
+	}{
+		{name: "direct keeps the bare verb", want: schema.SharedConsentCommand},
+		{name: "direct global keeps the bare global verb", global: true, want: schema.SharedConsentCommandGlobal},
+		{name: "gate marks proxied", gateProxied: true, want: schema.SharedConsentCommandForced, proxied: true},
+		{name: "workspace is proxied", workspaceProx: true, want: schema.SharedConsentCommandForced, proxied: true},
+		{name: "proxied global", gateProxied: true, global: true, want: schema.SharedConsentCommandForcedGlobal, proxied: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pinProxiedServerGlobals(t, tt.workspaceProx)
+			origGlobal := globalFlag
+			globalFlag = tt.global
+			t.Cleanup(func() { globalFlag = origGlobal })
+
+			out := captureNoticeStderr(t, func() {
+				noticeSharedMigrateRefusal(&schema.RemoteMigrateGateError{
+					CurrentVersion: 65, LatestVersion: 66, Pending: 1,
+					Decision: "shared-no-remote", Proxied: tt.gateProxied,
+				})
+			})
+			if !strings.Contains(out, "'"+tt.want+"'") {
+				t.Errorf("notice must prescribe '%s':\n%s", tt.want, out)
+			}
+			if got := strings.Contains(out, "--force"); got != tt.proxied {
+				t.Errorf("notice names --force = %t, want %t:\n%s", got, tt.proxied, out)
+			}
+			if got := strings.Contains(out, "co-resident library clients are stopped"); got != tt.proxied {
+				t.Errorf("notice names the client-stop precondition = %t, want %t:\n%s", got, tt.proxied, out)
+			}
+			if strings.Contains(out, "keep working") {
+				t.Errorf("notice promises reads keep working:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestNoticeDataBehindProxiedSendsThePullToTheServerHost pins the version-bump
+// notice's data-behind remedy on a proxied workspace. The front door refuses
+// `bd dolt pull` there (proxy.dolt_pull.unsupported), so the notice says where
+// to run it instead, and, as everywhere else on this stop, never names a forced
+// migrate: the proxied front door lets `bd migrate schema --force` through, so
+// naming it would hand the wedge to the one topology that can still take it.
+func TestNoticeDataBehindProxiedSendsThePullToTheServerHost(t *testing.T) {
+	pinJSONOutput(t, false)
+	for _, tt := range []struct {
+		name          string
+		gateProxied   bool
+		workspaceProx bool
+	}{
+		{name: "gate marks proxied", gateProxied: true},
+		{name: "workspace is proxied", workspaceProx: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pinProxiedServerGlobals(t, tt.workspaceProx)
+			out := captureNoticeStderr(t, func() {
+				noticeSharedMigrateRefusal(&schema.RemoteMigrateGateError{
+					CurrentVersion: 65, LatestVersion: 66, Pending: 1,
+					FallbackReason: "data-behind", Shared: true, Proxied: tt.gateProxied,
+				})
+			})
+			for _, want := range []string{"'" + schema.DataBehindRemedyCommand + "'", "server host", "#6575"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("proxied data-behind notice is missing %q:\n%s", want, out)
+				}
+			}
+			for _, absent := range []string{"--force", "bd dolt push", "designated migrator"} {
+				if strings.Contains(out, absent) {
+					t.Errorf("proxied data-behind notice names %q:\n%s", absent, out)
+				}
+			}
+		})
+	}
+}
+
+// TestInitJoinGuidanceProxiedPrescribesTheForcedVerb pins the bd init join
+// guidance (gastownhall/beads#6656): when the refusing gate is marked proxied,
+// the guidance names the forced verb, which a proxied front door lets
+// through; off the proxy it keeps the bare verb. The branch is defensive: the
+// guidance's only caller is init's non-proxied open, which never returns a
+// refusal marked proxied, so this calls the guidance directly.
+func TestInitJoinGuidanceProxiedPrescribesTheForcedVerb(t *testing.T) {
+	for _, tt := range []struct {
+		proxied bool
+		want    string
+	}{
+		{proxied: false, want: schema.SharedConsentCommand},
+		{proxied: true, want: schema.SharedConsentCommandForced},
+	} {
+		name := "direct"
+		if tt.proxied {
+			name = "proxied"
+		}
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			printInitJoinGuidance(&buf, &schema.RemoteMigrateGateError{
+				CurrentVersion: 65, LatestVersion: 66, Pending: 1,
+				Decision: "shared-no-remote", Proxied: tt.proxied,
+			})
+			out := buf.String()
+			if !strings.Contains(out, "`"+tt.want+"`") {
+				t.Errorf("init join guidance must name `%s`:\n%s", tt.want, out)
+			}
+			if got := strings.Contains(out, "--force"); got != tt.proxied {
+				t.Errorf("init join guidance names --force = %t, want %t:\n%s", got, tt.proxied, out)
+			}
+		})
+	}
 }

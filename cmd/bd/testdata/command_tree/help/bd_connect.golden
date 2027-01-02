@@ -1,6 +1,10 @@
-Attach this workspace to a remote bd serve over HTTP.
+Connect this directory to a named remote or a service URL.
 
-bd connect verifies the server first (a handshake: api_version, wire
+A name selects an existing registration and its login for this directory.
+No workspace is created. Use bd disconnect before switching between a
+named connection and a URL. With no argument, inspect the connection.
+
+For a URL, bd connect verifies the server first (a handshake: api_version, wire
 revision, and — when --expect-project-id is given — workspace identity) and
 writes nothing until that succeeds. On success it writes the per-user
 activation sidecar (.beads/http_target.json, never git-tracked) and sets this
@@ -29,28 +33,57 @@ port) or =1 for every server. Loopback means localhost, 127.0.0.0/8 and ::1;
 repository (and not under /proc or /dev); a CA that cannot meet that is
 configured with BEADS_HTTP_CA_FILE instead.
 
+With no argument and no named connection, bd connect changes nothing and reports what this workspace is
+connected to: the url, the protocol, and for bdp the BDP version and spec
+revision the service's discovery document names (or why it could not be
+fetched, or why bd cannot speak that version). A
+workspace with no sidecar is reported as not connected, with the local
+backend it selects.
+
+--protocol picks the wire, and is recorded in the sidecar: v0 dials bd
+serve's own HTTP routes; bdp sends every operation as a BDP call to a BDP
+service. With --protocol auto or no flag, bd tries v0 first. When the
+url is not a bd serve but answers BDP discovery, it connects over bdp and
+says it detected it. Over bdp the handshake is BDP discovery, which follows a
+307 to the same host (a canonical url redirecting to its version's url)
+and refuses a service whose BDP major.minor is not the 0.2 bd speaks (any
+0.2 patch, pre-release or build is accepted). Connect succeeds
+whenever discovery answers: a native BDP server that offers none of bd's v0
+operations is connected to with no project pin, reported as "v0 operations:
+not offered", and bd's issue commands refuse against it. Changing the
+protocol on the same url keeps the project pin. --bdp and --v0 are short for
+--protocol bdp and --protocol v0.
+
 Examples:
+  bd connect work                                          # use a registered service here
+  bd disconnect                                            # undo the directory connection
   bd connect http://127.0.0.1:8080                         # loopback, no TLS needed
   bd connect https://bd.example.com --expect-project-id p1 # pin workspace identity
   bd connect https://bd.example.com --ca-file ~/bd-ca.pem  # trust only this CA
+  bd connect https://bdp.example.com                       # a BDP service: bdp is detected
+  bd connect http://127.0.0.1:12345 --protocol bdp          # speak BDP call to a bdp serve
+  bd connect                                               # show what this workspace is connected to
   bd connect --clear                                       # forget the server, restoring the previous backend
 
 
 Usage:
-  bd connect [url] [flags]
+  bd connect [NAME|URL] [flags]
 
 Flags:
       --allow-plaintext            allow this connect's handshake over plain http to a non-loopback host; not recorded — later commands need BEADS_HTTP_ALLOW_INSECURE
+      --bdp                        same as --protocol bdp
       --ca-file string             trust ONLY this PEM file for this server (resolved and recorded as an absolute path)
-      --clear                      remove this workspace's http activation sidecar and restore its previous backend selection in metadata.json
+      --clear                      disconnect this directory (same as bd disconnect)
       --expect-project-id string   pin the workspace identity the server must present at every handshake
       --force                      allow switching a workspace that already selects a different backend
   -h, --help                       help for connect
+      --protocol string            Select auto (default, v0 first), bdp or v0
+      --v0                         same as --protocol v0
 
 Global Flags:
       --actor string              Actor name for audit trail (default: $BEADS_ACTOR, git user.name, $USER)
       --cpu-profile               Generate CPU profile for performance analysis
-      --database string           Run against a different server database for this invocation, without changing the project's configured database (proxied-server mode only)
+      --database string           Run against a different server database for this invocation, without changing the project's configured database (proxied-server mode only). Refused when it holds another beads project; a database with no beads project identity is allowed; set BEADS_SKIP_IDENTITY_CHECK=1 to override. Team-server workspaces always check identity
       --db string                 Database path (default: auto-discover .beads/*.db). In proxied-server mode, a value that isn't an existing path is treated as a database name override (see --database)
   -C, --directory string          Change to this directory before running the command (like git -C)
       --dolt-auto-commit string   Dolt auto-commit policy (off|on|batch). 'on': commit after each write. 'batch': defer commits to bd dolt commit; uncommitted changes persist in the working set until then (a live batch-mode bd process also flushes on SIGTERM/SIGHUP, except in proxied-server mode, where bd dolt commit is the only flush point). In proxied-server mode the deferral covers the writes the CLI makes on that route, including config and version metadata; explicit commit points (bd batch, bd mol bond/pour/squash, bd mol wisp create, and the wisp half of bd mol burn) still commit, and a bd serve process on the same database is unaffected. Default: on. Override via config key dolt.auto-commit
@@ -61,5 +94,6 @@ Global Flags:
       --no-color                  Disable color output (also: NO_COLOR=1 or CLICOLOR=0)
   -q, --quiet                     Suppress non-essential output (errors only)
       --readonly                  Read-only mode: block write operations (for worker sandboxes)
+  -R, --remote string             Use a named service for this command
       --sandbox                   Sandbox mode: disables Dolt auto-push
   -v, --verbose                   Enable verbose/debug output

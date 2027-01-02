@@ -29,6 +29,8 @@ exports_files(
 )
 
 exports_files([
+    "MODULE.bazel",
+    "gazelle.go.work",
     "go.mod",
     "go.sum",
 ])
@@ -64,13 +66,23 @@ exports_files(
     visibility = ["//scripts:__pkg__"],
 )
 
+# //internal/httpapi:httpapi_test: the --json reference whose count-field
+# vocabulary TestCountVocabularyIsStatedOnTheTypesAndTheJSONReference pins.
+exports_files(
+    ["docs/reference/json-schema.md"],
+    visibility = ["//internal/httpapi:__pkg__"],
+)
+
 # //scripts:android_release_docs_test: the docs describing the android/arm64
-# cgo release build.
+# cgo release build; //scripts:is_blocked_repair_docs_test: the upgrade notes
+# for the is_blocked repair (#7037).
 exports_files(
     [
         "CHANGELOG.md",
         "RELEASING.md",
         "docs/getting-started/installation.md",
+        "docs/getting-started/upgrading.md",
+        "engdocs/cli-compatibility.md",
     ],
     visibility = ["//scripts:__pkg__"],
 )
@@ -120,6 +132,13 @@ exports_files(
         "docs/docs.json",
     ],
     visibility = ["//test/docsync:__pkg__"],
+)
+
+# //internal/storage/embeddeddolt:embeddeddolt_test: the recovery guide whose
+# SQL recovery_guide_events_test.go runs.
+exports_files(
+    ["docs/recovery/accidental-1-2-1-release.md"],
+    visibility = ["//internal/storage/embeddeddolt:__pkg__"],
 )
 
 # //cmd/bd:bd_test: tracked git hooks (generator parity) and the formula
@@ -376,7 +395,9 @@ filegroup(
         "//internal/httpapi/wireshape:repo_doc_files",
         "//internal/httpapi/wireshape/cmd/gendigest:repo_doc_files",
         "//internal/httpclient:repo_doc_files",
+        "//internal/httpclient/credhelper:repo_doc_files",
         "//internal/httpclient/encode:repo_doc_files",
+        "//internal/httpclient/oauth:repo_doc_files",
         "//internal/httpclient/wire:repo_doc_files",
         "//internal/idgen:repo_doc_files",
         "//internal/initprocs:repo_doc_files",
@@ -430,6 +451,7 @@ filegroup(
         "//internal/storage/privfile:repo_doc_files",
         "//internal/storage/rowid:repo_doc_files",
         "//internal/storage/schema:repo_doc_files",
+        "//internal/storage/searchcountsequiv:repo_doc_files",
         "//internal/storage/sqlbuild:repo_doc_files",
         "//internal/storage/sqlclass:repo_doc_files",
         "//internal/storage/sqlcount:repo_doc_files",
@@ -447,6 +469,7 @@ filegroup(
         "//internal/testutil/fixtures:repo_doc_files",
         "//internal/testutil/integration:repo_doc_files",
         "//internal/testutil/legacyworkspace:repo_doc_files",
+        "//internal/testutil/sqlgate:repo_doc_files",
         "//internal/timeparsing:repo_doc_files",
         "//internal/tracker:repo_doc_files",
         "//internal/tracker/conformance:repo_doc_files",
@@ -493,6 +516,7 @@ filegroup(
         "//tests/migration:repo_doc_files",
         "//tests/regression:repo_doc_files",
         "//tests/upgrade_smoke:repo_doc_files",
+        "//third_party/bdp:repo_doc_files",
         "//third_party/cc_toolchain:repo_doc_files",
         "//third_party/patches:repo_doc_files",
         "//tools/bazel:repo_doc_files",
@@ -620,7 +644,9 @@ filegroup(
         "//internal/httpapi/wireshape:repo_go_srcs",
         "//internal/httpapi/wireshape/cmd/gendigest:repo_go_srcs",
         "//internal/httpclient:repo_go_srcs",
+        "//internal/httpclient/credhelper:repo_go_srcs",
         "//internal/httpclient/encode:repo_go_srcs",
+        "//internal/httpclient/oauth:repo_go_srcs",
         "//internal/httpclient/wire:repo_go_srcs",
         "//internal/idgen:repo_go_srcs",
         "//internal/initprocs:repo_go_srcs",
@@ -674,6 +700,7 @@ filegroup(
         "//internal/storage/privfile:repo_go_srcs",
         "//internal/storage/rowid:repo_go_srcs",
         "//internal/storage/schema:repo_go_srcs",
+        "//internal/storage/searchcountsequiv:repo_go_srcs",
         "//internal/storage/sqlbuild:repo_go_srcs",
         "//internal/storage/sqlclass:repo_go_srcs",
         "//internal/storage/sqlcount:repo_go_srcs",
@@ -691,6 +718,7 @@ filegroup(
         "//internal/testutil/fixtures:repo_go_srcs",
         "//internal/testutil/integration:repo_go_srcs",
         "//internal/testutil/legacyworkspace:repo_go_srcs",
+        "//internal/testutil/sqlgate:repo_go_srcs",
         "//internal/timeparsing:repo_go_srcs",
         "//internal/tracker:repo_go_srcs",
         "//internal/tracker/conformance:repo_go_srcs",
@@ -737,6 +765,7 @@ filegroup(
         "//tests/migration:repo_go_srcs",
         "//tests/regression:repo_go_srcs",
         "//tests/upgrade_smoke:repo_go_srcs",
+        "//third_party/bdp:repo_go_srcs",
         "//third_party/cc_toolchain:repo_go_srcs",
         "//third_party/patches:repo_go_srcs",
         "//tools/bazel:repo_go_srcs",
@@ -849,7 +878,9 @@ filegroup(
         "//internal/httpapi/wireshape:repo_go_test_srcs",
         "//internal/httpapi/wireshape/cmd/gendigest:repo_go_test_srcs",
         "//internal/httpclient:repo_go_test_srcs",
+        "//internal/httpclient/credhelper:repo_go_test_srcs",
         "//internal/httpclient/encode:repo_go_test_srcs",
+        "//internal/httpclient/oauth:repo_go_test_srcs",
         "//internal/httpclient/wire:repo_go_test_srcs",
         "//internal/idgen:repo_go_test_srcs",
         "//internal/initprocs:repo_go_test_srcs",
@@ -903,6 +934,7 @@ filegroup(
         "//internal/storage/privfile:repo_go_test_srcs",
         "//internal/storage/rowid:repo_go_test_srcs",
         "//internal/storage/schema:repo_go_test_srcs",
+        "//internal/storage/searchcountsequiv:repo_go_test_srcs",
         "//internal/storage/sqlbuild:repo_go_test_srcs",
         "//internal/storage/sqlclass:repo_go_test_srcs",
         "//internal/storage/sqlcount:repo_go_test_srcs",
@@ -920,6 +952,7 @@ filegroup(
         "//internal/testutil/fixtures:repo_go_test_srcs",
         "//internal/testutil/integration:repo_go_test_srcs",
         "//internal/testutil/legacyworkspace:repo_go_test_srcs",
+        "//internal/testutil/sqlgate:repo_go_test_srcs",
         "//internal/timeparsing:repo_go_test_srcs",
         "//internal/tracker:repo_go_test_srcs",
         "//internal/tracker/conformance:repo_go_test_srcs",
@@ -966,6 +999,7 @@ filegroup(
         "//tests/migration:repo_go_test_srcs",
         "//tests/regression:repo_go_test_srcs",
         "//tests/upgrade_smoke:repo_go_test_srcs",
+        "//third_party/bdp:repo_go_test_srcs",
         "//third_party/cc_toolchain:repo_go_test_srcs",
         "//third_party/patches:repo_go_test_srcs",
         "//tools/bazel:repo_go_test_srcs",
@@ -1087,7 +1121,9 @@ filegroup(
         "//internal/httpapi/wireshape:repo_other_files",
         "//internal/httpapi/wireshape/cmd/gendigest:repo_other_files",
         "//internal/httpclient:repo_other_files",
+        "//internal/httpclient/credhelper:repo_other_files",
         "//internal/httpclient/encode:repo_other_files",
+        "//internal/httpclient/oauth:repo_other_files",
         "//internal/httpclient/wire:repo_other_files",
         "//internal/idgen:repo_other_files",
         "//internal/initprocs:repo_other_files",
@@ -1141,6 +1177,7 @@ filegroup(
         "//internal/storage/privfile:repo_other_files",
         "//internal/storage/rowid:repo_other_files",
         "//internal/storage/schema:repo_other_files",
+        "//internal/storage/searchcountsequiv:repo_other_files",
         "//internal/storage/sqlbuild:repo_other_files",
         "//internal/storage/sqlclass:repo_other_files",
         "//internal/storage/sqlcount:repo_other_files",
@@ -1158,6 +1195,7 @@ filegroup(
         "//internal/testutil/fixtures:repo_other_files",
         "//internal/testutil/integration:repo_other_files",
         "//internal/testutil/legacyworkspace:repo_other_files",
+        "//internal/testutil/sqlgate:repo_other_files",
         "//internal/timeparsing:repo_other_files",
         "//internal/tracker:repo_other_files",
         "//internal/tracker/conformance:repo_other_files",
@@ -1204,6 +1242,7 @@ filegroup(
         "//tests/migration:repo_other_files",
         "//tests/regression:repo_other_files",
         "//tests/upgrade_smoke:repo_other_files",
+        "//third_party/bdp:repo_other_files",
         "//third_party/cc_toolchain:repo_other_files",
         "//third_party/patches:repo_other_files",
         "//tools/bazel:repo_other_files",

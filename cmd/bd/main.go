@@ -33,6 +33,7 @@ import (
 	"github.com/steveyegge/beads/internal/doltserver"
 	"github.com/steveyegge/beads/internal/hooks"
 	"github.com/steveyegge/beads/internal/httpclient"
+	"github.com/steveyegge/beads/internal/httpclient/credhelper"
 	"github.com/steveyegge/beads/internal/initprocs"
 	"github.com/steveyegge/beads/internal/metrics"
 	"github.com/steveyegge/beads/internal/migration"
@@ -143,6 +144,14 @@ var (
 	// after they actually delete rows, allowing post-run auto-export to record
 	// an intentional empty JSONL artifact instead of treating it as ambiguous.
 	commandMayEmptyJSONLExport atomic.Bool
+
+	// commandSkipsPostRunMaintenance is set by a check that promises to leave
+	// the workspace untouched although its command is not in readOnlyCommands:
+	// `bd doctor --check=export` inspects the very file post-run auto-export
+	// rewrites and stages (GH#6955). It turns the whole post-command
+	// maintenance net off for this invocation (runsPostCommandMaintenance);
+	// the other doctor modes keep it.
+	commandSkipsPostRunMaintenance atomic.Bool
 
 	// commandDeletedIssueIDs is the in-process handoff from the delete
 	// commands to post-run auto-export: ids this command hard-deleted are
@@ -275,8 +284,12 @@ func effectiveRootStorePolicy(cmdName string, strictReadonly bool) rootStorePoli
 // serve never reached this branch at all (PersistentPostRunE only closes the
 // provider there); server and shared-server mode do, so the exclusion has to be
 // stated rather than inherited.
+//
+// An invocation that promised to write nothing is excluded the same way, through
+// commandSkipsPostRunMaintenance: a read-only diagnostic must not refresh,
+// stage, back up or push anything on its way out.
 func runsPostCommandMaintenance(cmdName string, strictReadonly bool) bool {
-	if cmdName == serveCmdName {
+	if cmdName == serveCmdName || commandSkipsPostRunMaintenance.Load() {
 		return false
 	}
 	return effectiveRootStorePolicy(cmdName, strictReadonly).runMaintenance
@@ -415,6 +428,41 @@ func isRemoteSyncCommand(cmd *cobra.Command) bool {
 	return parent != nil && parent.Name() == "dolt"
 }
 
+// remoteSyncAdopts reports whether this `bd dolt pull` may adopt a remote
+// another clone already migrated (gastownhall/beads#8974): its store open then
+// fetches the default remote before the migrate gate routes and, when the
+// clone can fast-forward to it losslessly, adopts it (dolt.Config.
+// RemoteSyncAdopt). Only a pull that will actually sync that remote qualifies:
+//
+//   - not under dolt.local-only: the pull's RunE then prints "Remote sync is
+//     disabled" and pulls nothing, so its open must not have contacted the
+//     remote, or fast-forwarded (and on a shared server promoted the schema
+//     for every client) first;
+//   - not a pull of another remote: the gate compares this clone against the
+//     default remote (doltDefaultRemote), and consent to take another
+//     remote's history says nothing about that one's.
+//
+// Every other command, and such a pull, opens as before: RemoteSyncOpen alone
+// lets `bd dolt pull` through the data-behind stop and nothing else.
+func remoteSyncAdopts(cmd *cobra.Command, args []string) bool {
+	if !isRemoteSyncCommand(cmd) || isDoltLocalOnly() {
+		return false
+	}
+	// cobra validated the remote argument before the pre-run
+	// (validateRemoteArg), so this cannot fail here.
+	remote, err := remoteFromArgs(cmd, args)
+	if err != nil {
+		return false
+	}
+	return remote == "" || remote == doltDefaultRemote
+}
+
+// doltDefaultRemote is the remote `bd dolt pull` pulls when it names none,
+// and the one the migrate gate compares a clone against: dolt.New's default
+// for Config.Remote (which the CLI never overrides) and embeddeddolt's
+// defaultRemote.
+const doltDefaultRemote = "origin"
+
 // isForcedMigrate reports whether cmd is `bd migrate` or `bd migrate schema`
 // invoked with --force: the operator confirming they are the single designated
 // migrator, so the remote-migrate gate (#4259) must not block this run's store
@@ -450,6 +498,49 @@ func printGlobalDatabaseConsentHint(w io.Writer, e *schema.RemoteMigrateGateErro
 	consent := schema.SharedConsentCommandGlobal
 	if e != nil && e.IsDataBehind() && e.Shared {
 		consent = schema.SharedConsentCommandForcedGlobal
+	}
+	// The blunt remote-backed stop's migrate step is the designated migrator's
+	// forced verb (gastownhall/beads#8975), for the same reason: with a remote
+	// configured the bare verb's consent is never read.
+	if e.IsBluntStop() {
+		consent = schema.SharedConsentCommandForcedGlobal
+	}
+	// A proxied front door refuses the bare verb (gastownhall/beads#6656), so
+	// the shared-no-remote stop there names the forced one, as its block does.
+	if e != nil && e.Proxied && e.Decision == "shared-no-remote" {
+		consent = schema.SharedConsentCommandForcedGlobal
+	}
+	// A refusal whose remedy includes a pull (the data-behind stop, and the
+	// adopt routes since gastownhall/beads#8974) needs that pull aimed at the
+	// same database: --global is a root flag, so the pull's open moves
+	// whichever database it selects, and the bare one moves the project's.
+	if e != nil && !e.Proxied && (e.IsDataBehind() || e.AdoptsByPull()) {
+		pull := globalPullCommand
+		if e.RemoteSyncDisabled {
+			// The pull under dolt.local-only, the adopting one
+			// (gastownhall/beads#8974) and the data-behind one
+			// (gastownhall/beads#8995) alike.
+			pull = globalLocalOnlyPullCommand
+		}
+		fmt.Fprintf(w,
+			"\n  This command targeted the global database (--global), so run the\n"+
+				"  pull and any migrate step with the same flag:\n"+
+				"        %s\n"+
+				"        %s\n",
+			pull, consent)
+		return
+	}
+	// The plain adopt stop, and the adopt-ff stop where this bd's pull does
+	// not adopt, adopt with the older release's pull: under --global that
+	// pull needs the flag too, and the migrate step below would contradict
+	// their "Do NOT migrate here".
+	if e != nil && (e.Decision == "adopt" || (e.Decision == "adopt-ff" && !e.AdoptsByPull())) {
+		fmt.Fprintf(w,
+			"\n  This command targeted the global database (--global), so run the\n"+
+				"  older release's pull, and any export before it, with the same flag:\n"+
+				"        %s --global\n",
+			e.OlderReleasePull())
+		return
 	}
 	fmt.Fprintf(w,
 		"\n  This command targeted the global database (--global), so run the\n"+
@@ -505,6 +596,12 @@ func renderTypedOpenError(err error) bool {
 	// #5699: a migration stopped on schema-encoding drift names the step and
 	// the operator-supervised recovery instead of a raw engine error.
 	if renderSchemaEncodingDrift(err) {
+		return true
+	}
+	// GH#8819: embedded Dolt cannot load its global configuration from HOME
+	// or DOLT_ROOT_PATH. The store is healthy, so name the root and its
+	// remedy, not the generic "failed to open database ... bd init" advice.
+	if renderDoltRootError(err) {
 		return true
 	}
 	return false
@@ -1237,7 +1334,7 @@ func init() {
 	// Register persistent flags
 	rootCmd.PersistentFlags().StringVarP(&changeDir, "directory", "C", "", "Change to this directory before running the command (like git -C)")
 	rootCmd.PersistentFlags().StringVar(&dbPath, "db", "", "Database path (default: auto-discover .beads/*.db). In proxied-server mode, a value that isn't an existing path is treated as a database name override (see --database)")
-	rootCmd.PersistentFlags().StringVar(&databaseFlag, "database", "", "Run against a different server database for this invocation, without changing the project's configured database (proxied-server mode only)")
+	rootCmd.PersistentFlags().StringVar(&databaseFlag, "database", "", "Run against a different server database for this invocation, without changing the project's configured database (proxied-server mode only). Refused when it holds another beads project; a database with no beads project identity is allowed; set BEADS_SKIP_IDENTITY_CHECK=1 to override. Team-server workspaces always check identity")
 	rootCmd.PersistentFlags().StringVar(&actor, "actor", "", "Actor name for audit trail (default: $BEADS_ACTOR, git user.name, $USER)")
 	rootCmd.PersistentFlags().BoolVar(&jsonOutput, "json", false, "Output in JSON format")
 	rootCmd.PersistentFlags().String("format", "", "Output format (json). Alias for --json")
@@ -1391,6 +1488,7 @@ var rootCmd = &cobra.Command{
 		// Reset per-command write tracking (used by Dolt auto-commit).
 		commandDidWrite.Store(false)
 		commandMayEmptyJSONLExport.Store(false)
+		commandSkipsPostRunMaintenance.Store(false)
 		commandDeletedIssueIDs.reset()
 		commandDidExplicitDoltCommit = false
 		commandDidWriteTipMetadata = false
@@ -1410,29 +1508,16 @@ var rootCmd = &cobra.Command{
 		// per-command context and losing Ctrl-C entirely.
 		setRootContext(setupGracefulShutdown())
 
+		// A credential helper's request names the bd that sent it.
+		credhelper.ClientVersion = Version
+
 		// Initialize OTel. Telemetry is opt-in — initTelemetry is a noop
 		// unless BD_OTEL_ENABLED=true or a legacy BD_OTEL_* selector is set.
 		// Must run before any DB access so SQL spans nest under the command
 		// span.
 		initTelemetry(rootCtx, Version)
 
-		// Materialize the user-level metrics config only when metrics are
-		// actually enabled. When metrics are disabled (BD_DISABLE_METRICS or a
-		// user-global metrics.disabled), there is nothing to bootstrap. The
-		// send-metrics flusher is exempt so it never recurses into bootstrap.
-		// This mirrors the resolveMetricsEnabled() gate on the first-run notice
-		// below. (~/.config/bd/ lives outside the repo, so this write is not a
-		// stealth/per-repository trace; stealth init is handled by suppressing
-		// the first-run notice, not by skipping this user-global bootstrap.)
-		if cmd.Name() != metrics.SendMetricsSubcommand && resolveMetricsEnabled() {
-			if err := metrics.EnsureUserConfigDefaults(); err != nil {
-				debug.Logf("warning: ensure user config defaults failed: %v", err)
-			}
-		}
-
-		if _, err := metrics.Init(Version, resolveMetricsEnabled(), resolveMetricsEndpoint()); err != nil {
-			debug.Logf("warning: metrics init failed: %v", err)
-		}
+		bootstrapAndInitMetrics(cmd.Name())
 
 		if cmd.Name() == metrics.SendMetricsSubcommand {
 			return nil
@@ -1446,6 +1531,9 @@ var rootCmd = &cobra.Command{
 		debug.SetVerbose(verboseFlag)
 		debug.SetQuiet(quietFlag)
 
+		if cmd.Root().PersistentFlags().Changed("remote") && hasLocalSelector(cmd) {
+			return HandleErrorRespectJSON("choose one of -R, -C, --db, --database, --global or --scope")
+		}
 		if err := applyChangeDirSelection(); err != nil {
 			return err
 		}
@@ -1455,6 +1543,12 @@ var rootCmd = &cobra.Command{
 			return HandleError("%v", err)
 		}
 
+		if err := selectPersonalRemote(cmd, args); err != nil {
+			return err
+		}
+		if path := commandRegistryPath(cmd); strings.HasPrefix(path, "remote ") || selectedRemoteContext != nil || qualifiedReads != nil {
+			return nil
+		}
 		loadSelectionEnvironment()
 
 		// Apply viper configuration if flags weren't explicitly set
@@ -1787,6 +1881,17 @@ var rootCmd = &cobra.Command{
 			}
 		}
 
+		// GH#7034: bd import with BEADS_DIR at the project root of an
+		// initialized workspace refuses as every other command run there
+		// does, with the note that names the directory meant. It asks before
+		// discovery, which in server mode routes such a root as a workspace
+		// with no store in it, past the import fallback below; see
+		// importRefusesBeadsDirAtProjectRoot.
+		if dbPath == "" && cmd.Name() == "import" && importRefusesBeadsDirAtProjectRoot() {
+			printNoDatabaseRefusal()
+			return SilentExit()
+		}
+
 		// Capture redirect info BEFORE FindDatabasePath() follows the redirect.
 		// When .beads/redirect points to a shared directory with a different
 		// dolt_database, the source's database name would be lost. Capture it
@@ -1894,6 +1999,10 @@ var rootCmd = &cobra.Command{
 					// which follows redirect files. Without this, a redirected .beads
 					// would create a local database instead of using the redirect target.
 					// (GH#bd-0qel)
+					//
+					// A BEADS_DIR that names the project root of an initialized
+					// workspace never gets here: bd import refused it ahead of
+					// discovery (importRefusesBeadsDirAtProjectRoot, GH#7034).
 					targetBeadsDir := beads.FindBeadsDir()
 					if targetBeadsDir == "" {
 						// An explicit BEADS_DIR is authoritative even
@@ -2106,6 +2215,11 @@ var rootCmd = &cobra.Command{
 		// set-or-clear discipline as the gate override above.
 		schema.SetLocalMigrateConsent(isMigrateConsentCommand(cmd))
 
+		// Under dolt.local-only `bd dolt pull` fetches nothing, so a gate
+		// refusal that adopts by pulling must say to turn remote sync back
+		// on first (gastownhall/beads#8974). Same set-or-clear discipline.
+		schema.SetRemoteSyncDisabled(isDoltLocalOnly())
+
 		// Auto-migrate database on version bump (bd-jgxi).
 		// Runs for ALL non-preview commands (including read-only ones) because
 		// the migration opens its own store connection, writes the version
@@ -2122,6 +2236,13 @@ var rootCmd = &cobra.Command{
 			autoMigrateOnVersionBump(beadsDir)
 		}
 
+		// One warning per command for an old no-db=true: the identity
+		// preview and the real open below both run under this pre-run, so
+		// neither prints it.
+		if msg := config.NoDBObsoleteWarning(); msg != "" {
+			WarnError("%s", msg)
+		}
+
 		// Initialize direct storage access
 		var err error
 
@@ -2135,6 +2256,7 @@ var rootCmd = &cobra.Command{
 			BeadsDir:         beadsDir,
 			LenientOpen:      isWorkingSetReconcileCommand(cmd),
 			RemoteSyncOpen:   isRemoteSyncCommand(cmd),
+			RemoteSyncAdopt:  remoteSyncAdopts(cmd, args),
 			// Bulk loads outlive the pool's 10s fast-fail on every server
 			// pause (wy-sbgucn); explicit env/config settings still win.
 			PoolReadTimeoutFallback: bulkLoadPoolReadTimeout(cmd),
@@ -2176,6 +2298,7 @@ var rootCmd = &cobra.Command{
 		// never consulted it. IsDoltServerMode is a superset of
 		// HostImpliesServerMode, so nothing that reached server mode before
 		// stops reaching it now.
+		metadataAbsent := false
 		if cfg == nil && configfile.DefaultConfig().IsDoltServerMode() {
 			logConfigDiscovery(beadsDir, "no metadata.json; env/config.yaml select server mode")
 			cfg = configfile.DefaultConfig()
@@ -2213,14 +2336,9 @@ var rootCmd = &cobra.Command{
 			}
 		} else if cfgErr == nil {
 			logConfigDiscovery(beadsDir, "config discovery")
-			// Load returned (nil, nil) — no config file found.
-			// Fall back to the canonical default database name; matches the
-			// behavior of newDoltStoreFromConfig / newReadOnlyStoreFromConfig
-			// (see store_factory.go). Without this, embeddeddolt.New rejects
-			// the empty database name with "database name must not be empty
-			// (caller should default to \"beads\")".
-			fmt.Fprintf(os.Stderr, "warning: no beads configuration found in %s; using default database name %q\n", beadsDir, configfile.DefaultDoltDatabase)
-			doltCfg.Database = configfile.DefaultDoltDatabase
+			// Load returned (nil, nil) — no config file found. The database
+			// is named below, once shared-server mode has had its say.
+			metadataAbsent = true
 		}
 		// Honor shared-server mode even when no project config was found
 		// (cfg == nil) or the parse failed. The override inside the
@@ -2235,6 +2353,26 @@ var rootCmd = &cobra.Command{
 			if cmdCtx != nil {
 				cmdCtx.ServerMode = doltCfg.ServerMode
 			}
+		}
+		if metadataAbsent {
+			// An embedded workspace without metadata.json opens the database
+			// resolveMetadatalessEmbeddedDatabase names — the same one the
+			// identity preview and the store factories resolve — rather than
+			// the literal default, which created a second database beside
+			// the workspace's own (GH#4135). Server mode keeps the default
+			// name, and so does --global, which names its database below: a
+			// refused local selection must not preempt it. Without a name
+			// embeddeddolt.New rejects the open with "database name must not
+			// be empty".
+			selection := metadatalessDatabaseSelection{Database: configfile.DefaultDoltDatabase, Source: "the default"}
+			if !doltCfg.ServerMode && !doltCfg.ProxiedServer && !globalFlag {
+				var err error
+				if selection, err = resolveMetadatalessEmbeddedDatabase(beadsDir); err != nil {
+					return HandleError("%v", err)
+				}
+			}
+			fmt.Fprintf(os.Stderr, "warning: no beads configuration found in %s; using database %q (%s)\n", remedy.PrintedValue(beadsDir), selection.Database, selection.Source)
+			doltCfg.Database = selection.Database
 		}
 		// Defensive: embeddeddolt.New rejects an empty database name, so
 		// default it even on paths that never set one.
@@ -2565,10 +2703,10 @@ var rootCmd = &cobra.Command{
 				maybeAutoPruneEventsJournal(rootCtx, beads.FindBeadsDir())
 			}
 			// Auto-backup, through the provider this command opened. Same
-			// gate as the direct arm's maintenance net below (strict
-			// --readonly, `bd serve` and a migration freeze all skip it),
-			// plus previews: a --dry-run must not register a backup remote
-			// or write backup state. proxiedAutoBackupBackend decides the
+			// gate as the direct arm's maintenance net below: strict
+			// --readonly, `bd serve`, a preview and a migration freeze all
+			// skip it — a --dry-run must not register a backup remote or
+			// write backup state. proxiedAutoBackupBackend decides the
 			// topology, so this stays inert off managed-local.
 			if runsPostCommandMaintenance(cmd.Name(), readonlyMode) && !isPreviewCommand(cmd) && !commandFreeze.Frozen() {
 				runPostRunAutoBackup(rootCtx)
@@ -2587,7 +2725,15 @@ var rootCmd = &cobra.Command{
 			// of them. Guarding the outer block keeps that promise in one
 			// place instead of six. Writes never get here at all: they were
 			// refused in PersistentPreRunE.
-			if runsPostCommandMaintenance(cmd.Name(), readonlyMode) && !commandFreeze.Frozen() {
+			//
+			// A --dry-run/--inspect preview skips the net for the same reason
+			// a freeze does: it promised to mutate nothing. Backup, export and
+			// push write outside the store the preview opened (.beads/backup,
+			// issues.jsonl and export-state.json, push-state.json, the Dolt
+			// remote), and on embedded the refused backup still stamps its
+			// throttle, starving the next real write's backup (GH#8325). The
+			// proxied arm above applies the same gate.
+			if runsPostCommandMaintenance(cmd.Name(), readonlyMode) && !isPreviewCommand(cmd) && !commandFreeze.Frozen() {
 				// Dolt auto-commit: after a successful write command (and after final flush),
 				// create a Dolt commit so changes don't remain only in the working set.
 				if commandDidWrite.Load() && !commandDidExplicitDoltCommit {
@@ -2605,16 +2751,18 @@ var rootCmd = &cobra.Command{
 					} else if mode == doltAutoCommitOn {
 						// Apply tip metadata writes now (deferred in recordTipShown for Dolt).
 						//
-						// A store that refuses writes by construction — the
-						// preview open, and strict --readonly — must not turn
-						// an otherwise successful command into a non-zero exit
-						// here. This block is deliberately not gated by the
-						// read-only classification, and that has been fine
-						// because OpenForReadOnlyCommand is "otherwise a normal
-						// writable store"; the write-refusing opens break that
-						// assumption. Tip bookkeeping is incidental and
-						// recordTipShown's own contract is that it may fail
-						// silently, so skip it and carry on.
+						// This block is deliberately not gated by the
+						// read-only classification: a classified read opens
+						// OpenForReadOnlyCommand, which is "otherwise a normal
+						// writable store". The opens that refuse writes by
+						// construction (a preview's, strict --readonly's)
+						// never get here, because the outer gate above skips
+						// both. The ErrReadOnly tolerance below is defense in
+						// depth for any write-refusing store that still does:
+						// tip bookkeeping is incidental, and recordTipShown's
+						// own contract is that it may fail silently, so it
+						// must not turn an otherwise successful command into
+						// a non-zero exit. Skip it and carry on.
 						tipWritesRefused := false
 						for tipID := range commandTipIDsShown {
 							key := fmt.Sprintf("tip_%s_last_shown", tipID)
@@ -2887,10 +3035,22 @@ func setupGracefulShutdown() (context.Context, context.CancelFunc) {
 	go func() {
 		select {
 		case <-sigCh:
-			flushBatchCommitOnShutdown()
+			// Cancel first: a remote login waiting on the terminal or on
+			// the service stops at once (readLoginToken restores the
+			// terminal before it reports the cancellation), and a batch of
+			// remote rows starts no other destination. The flush below
+			// uses a context of its own.
 			cancel()
-			// On second signal, force exit
+			// A credential helper's process group dies with bd, before a
+			// slow batch flush could keep it running (spec Limits).
+			credhelper.KillAll()
+			flushBatchCommitOnShutdown()
+			// On second signal, force exit: kill a login helper still in
+			// its grace and restore the terminal it may have left with
+			// echo off, since os.Exit skips the deferred restore.
 			<-sigCh
+			credhelper.KillAll()
+			credhelper.RestoreTerminals()
 			os.Exit(1)
 		case <-ctx.Done():
 			signal.Stop(sigCh)
@@ -3080,7 +3240,7 @@ func validateWorkspaceIdentity(ctx context.Context, s storage.DoltStorage, beads
 }
 
 func main() {
-	initprocs.Done()
+	initprocs.Bound()
 	// BD_NAME overrides the binary name in help text (e.g. BD_NAME=ops makes
 	// "ops --help" show "ops" instead of "bd"). Useful for multi-instance
 	// setups where wrapper scripts set BEADS_DIR for routing.
@@ -3125,6 +3285,43 @@ func main() {
 	}
 }
 
+// bootstrapAndInitMetrics is the PersistentPreRun metrics step: bootstrap the
+// user-level metrics config, then initialize the collector from
+// metricsEnabledAfterBootstrap, so a value the bootstrap just wrote (a metrics
+// opt-out carried over from the pre-GH#8113 macOS config), or its failure to
+// write one, governs this very run.
+func bootstrapAndInitMetrics(cmdName string) {
+	bootstrapMetricsUserConfig(cmdName)
+	if _, err := metrics.Init(Version, metricsEnabledAfterBootstrap(), resolveMetricsEndpoint()); err != nil {
+		debug.Logf("warning: metrics init failed: %v", err)
+	}
+}
+
+// bootstrapMetricsUserConfig materializes the user-level metrics config only
+// when metrics are actually enabled. When metrics are disabled
+// (BD_DISABLE_METRICS or a user-global metrics.disabled), there is nothing to
+// bootstrap. The send-metrics flusher is exempt so it never recurses into
+// bootstrap. This mirrors the resolveMetricsEnabled() gate on the first-run
+// notice. (~/.config/bd/ lives outside the repo, so this write is not a
+// stealth/per-repository trace; stealth init is handled by suppressing the
+// first-run notice, not by skipping this user-global bootstrap.) Shell
+// completion is exempt too: it runs on every Tab press, must stay fast and
+// quiet, and should never be the command that writes the user config or
+// prints the GH#8113 carry-over notice into a completion menu. (cobra
+// registers __completeNoDesc as an alias of __complete, so cmd.Name() is
+// always the latter.)
+func bootstrapMetricsUserConfig(cmdName string) {
+	switch cmdName {
+	case metrics.SendMetricsSubcommand, cobra.ShellCompRequestCmd:
+		return
+	}
+	if resolveMetricsEnabled() {
+		if err := metrics.EnsureUserConfigDefaults(); err != nil {
+			debug.Logf("warning: ensure user config defaults failed: %v", err)
+		}
+	}
+}
+
 func resolveMetricsEnabled() bool {
 	if v, ok := os.LookupEnv(metrics.EnvDisableMetrics); ok {
 		return !envTruthyValue(v)
@@ -3142,6 +3339,40 @@ func resolveMetricsEnabled() bool {
 	// repository's .beads/config.yaml (highest viper precedence) could re-enable
 	// metrics for a user who ran `bd metrics off`.
 	return !config.MetricsDisabledByUserConfig()
+}
+
+// metricsEnabledAfterBootstrap is the metrics consent for a run once the
+// user-config bootstrap has had its chance: resolveMetricsEnabled, except on
+// macOS (darwin and ios, GH#8113). There an opt-out may still sit in the
+// pre-GH#8113 ~/Library/Application Support config, which bd no longer reads
+// and carries over only when the bootstrap can write metrics.disabled. So
+// unless BD_DISABLE_METRICS decides, metrics run only when the user config bd
+// reads holds a valid bool metrics.disabled; otherwise (no config, an
+// unwritable or malformed one, a commented-out metrics block, a skipped
+// bootstrap) this run keeps metrics off, silently, with no Application
+// Support access and no write. The metrics collector, the first-run notice,
+// bd metrics status and the doctor check all use it, so they agree.
+// resolveMetricsEnabled stays the gate in front of the bootstrap itself.
+func metricsEnabledAfterBootstrap() bool {
+	if !resolveMetricsEnabled() {
+		return false
+	}
+	if _, ok := os.LookupEnv(metrics.EnvDisableMetrics); ok {
+		return true // a falsey BD_DISABLE_METRICS turned metrics on explicitly
+	}
+	return savedMetricsConsent()
+}
+
+// savedMetricsConsent is the metrics choice the user config records, before
+// any environment override: metricsEnabledByConfig, except that on macOS
+// (darwin and ios, GH#8113) it is on only when the user config holds a valid
+// bool metrics.disabled (see metricsEnabledAfterBootstrap). Off macOS it is
+// exactly metricsEnabledByConfig.
+func savedMetricsConsent() bool {
+	if !metricsEnabledByConfig() {
+		return false
+	}
+	return !metrics.MacOSFamilyPlatform() || config.UserConfigSetsBoolKey("metrics.disabled")
 }
 
 func resolveMetricsEndpoint() string {

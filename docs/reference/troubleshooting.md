@@ -44,6 +44,9 @@ This happens when a binary from an earlier `go install` sits in `~/go/bin/`
 ahead of a newer package-manager install. Choose one installation method
 (Homebrew recommended) and stick with it.
 
+Git hooks can select a different `bd` than your interactive shell does; see
+[Hooks run a different bd than your shell](#hooks-run-a-different-bd-than-your-shell).
+
 ### `zsh: killed bd` on macOS
 
 Verify the download against the release checksums. If a fresh
@@ -84,9 +87,54 @@ bd init
 BEADS_DIR=/path/to/.beads bd list
 ```
 
+### "embedded Dolt cannot use HOME=... for its global configuration"
+
+In embedded mode, Dolt keeps its global configuration in
+`.dolt/config_global.json` under `DOLT_ROOT_PATH` when that is set, and under
+`HOME` otherwise. When Dolt cannot use that directory, every command on the
+workspace, `bd init` included, stops with this error, which names the
+variable and the path. That happens when `HOME` is missing (Dolt never
+creates it), when `DOLT_ROOT_PATH` is missing and cannot be created, when
+the directory is a regular file or is read-only without a `.dolt` directory
+inside, or when its `.dolt/config_global.json` cannot be read or is not
+valid JSON:
+
+```text
+Error: embedded Dolt cannot use HOME=/nonexistent/home for its global configuration: ...; no database was opened; the store is unchanged; ...
+```
+
+`bd --json` writes the same message as `error`, the remedy as `hint`, and
+`dolt_root_source` (`HOME`, `DOLT_ROOT_PATH`, or `account_home` when `HOME`
+is unset) and `dolt_root` (the path). Nothing in the store is touched, and bd
+does not create the directory for you.
+
+Earlier releases reported the same cause as
+`Error 1049: database not found` on a healthy store, and `bd init` could
+panic. Do not run `bd init` or restore a backup over it: the data is intact.
+
+```bash
+# Point HOME at a writable directory
+HOME=/path/to/writable/home bd list
+
+# Or give Dolt its own writable root and keep HOME as it is
+export DOLT_ROOT_PATH=/path/to/writable/dolt-root
+bd list
+```
+
+When the cause is the file itself, a hand-edited `config_global.json` that
+is not valid JSON (`invalid character ...`, `unexpected end of JSON input`)
+or one this account cannot read, fix the file or its permissions, or remove
+it: Dolt writes a fresh one on the next command. Pointing `HOME` or
+`DOLT_ROOT_PATH` elsewhere also works, but leaves your Dolt settings behind.
+
+Set `DOLT_ROOT_PATH` in the environment (your shell profile, the service
+unit, or the CI job), not in `.beads/.env`: bd ignores `DOLT_ROOT_PATH`
+there, as it does every `DOLT_*` key other than `DOLT_REMOTE_USER` and
+`DOLT_REMOTE_PASSWORD`.
+
 ### Missing metadata.json: bd refuses to open, or picked the wrong database
 
-In 1.4.0, losing `.beads/metadata.json` can make Beads open a new,
+In 1.4.0 and 1.4.1, losing `.beads/metadata.json` can make Beads open a new,
 empty database named `beads` beside your original. Preserve both.
 [Restore the metadata](/reference/configuration#missing-metadata-json)
 from a known-good copy before opening the workspace again.
@@ -491,6 +539,56 @@ bd conflicts show
 
 See [Merge Conflicts](/recovery/merge-conflicts) for the full runbook.
 
+### Push logs "conjoin of database failed" over SSH
+
+**Symptom:** `bd dolt push` to a `git+ssh://` remote prints this error and then
+reports the push complete:
+
+```
+conjoin of database failed with error: kex_exchange_identification: read: Connection reset by peer
+```
+
+The pushed data does reach the remote, but the remote's table files keep
+accumulating and `bd dolt pull` gets slower with every push.
+
+**Cause:** after a push, Dolt compacts (*conjoins*) the remote's table files.
+Older Dolt opened a separate SSH connection for each table file it conjoined,
+all at once. A burst larger than the SSH server's `MaxStartups` limit gets its
+excess connections dropped before authentication, so the compaction fails
+while the push itself succeeds, and the next compaction has even more files
+to merge. This is a known cause in affected Dolt versions, not an explanation
+for every SSH connection reset. Tracked in beads
+[#6359](https://github.com/gastownhall/beads/issues/6359) and upstream
+[dolthub/dolt#11739](https://github.com/dolthub/dolt/issues/11739); fixed by
+[dolthub/dolt#11742](https://github.com/dolthub/dolt/pull/11742) and
+[dolthub/dolt#11745](https://github.com/dolthub/dolt/pull/11745).
+
+**Fix:** upgrade the Dolt engine that runs the push. Both fixes shipped in
+Dolt 2.3.3. Which engine that is depends on how `bd` runs Dolt:
+
+- **Embedded mode**: the push runs on the Dolt engine linked into `bd`
+  itself, so only a `bd` build linking a fixed engine fixes it. The engine in
+  beads v1.3.4 predates the fix and is affected; beads `main` already links
+  Dolt 2.6.0, which carries it. Upgrading a standalone `dolt` binary does not
+  replace the embedded engine.
+- **Server mode or an external Dolt**: git-protocol pushes and pulls run
+  through the `dolt` CLI and the `dolt sql-server`, not the engine inside
+  `bd`. Install the supported version from
+  [Which Dolt version to install](/architecture/dolt#which-dolt-version-to-install)
+  for both, then restart the server on the new binary. A `dolt` already at
+  2.3.3 or newer is not affected, whatever the `bd` version. The 2.6.0
+  minimum in the `"bd requires dolt 2.6.0 or newer"` entry above does not
+  catch a `dolt` whose version `bd` cannot determine, so check
+  `dolt version` yourself.
+
+**Workaround until you can upgrade:** if you administer the SSH server the
+remote lives on, raise `MaxStartups` in its `sshd_config` and reload the SSH
+service. The reporter of #6359 got compaction working again with
+`MaxStartups 100:30:200`; treat that as one reported example, not a setting
+guaranteed to be enough, since a larger burst can still exceed it. A Git host
+you do not administer cannot be tuned this way. Upgrading remains the
+permanent fix.
+
 ## Git Hook Issues
 
 ### Hooks not running
@@ -511,6 +609,70 @@ cat .git/hooks/pre-commit
 
 # Run manually
 .git/hooks/pre-commit
+```
+
+### Hooks run a different bd than your shell
+
+**Symptom:** commits warn `beads: pre-commit export warning: exit status 1`
+(sometimes after an error such as `check wisps table … table has unknown
+fields`), or, on `main`, `bd hooks install` / `bd init` prints
+`⚠ Git hooks run the bd that PATH selects, a different file from this bd` or
+`⚠ Git hooks run bd from PATH, but PATH has no bd`.
+
+**Cause:** installed hooks start `bd` by name, so they run whichever `bd` the
+hook's shell finds first on `PATH`. Git, an IDE, or a GUI client can start
+hooks with a different `PATH` than your terminal, and an older `bd` there
+cannot open a database a newer `bd` wrote. The quoted `check wisps table` /
+`table has unknown fields` chain comes from older 1.0.x-era `bd` code that
+current `bd` no longer contains, so seeing it only from git means an old
+binary is being selected. A generic `Error 1105` by itself does not prove
+that; compare the selected binaries as shown below.
+
+Once the hook is running, its `bd export` and `bd import` steps run the same
+`bd` as the hook itself. The hook's first `bd` is still found on `PATH`: the
+hooks stay portable and pin no machine-specific path, so no update to `bd`
+can repair a stale `bd` the hook's `PATH` already selects. Fix the selection.
+
+**Check:** compare the `bd` you run with the one the hook shell selects:
+
+```bash
+# Your interactive bd: path and version
+command -v bd
+bd version
+
+# Every bd on PATH, in order
+type -a bd          # or: which -a bd
+
+# What a git hook's shell selects
+sh -c 'command -v bd; bd version'
+
+# The same check under git's own environment
+git -c alias.bdcheck='!command -v bd; bd version' bdcheck
+```
+
+If the paths or versions differ, the hooks run the other one.
+
+**Fix:** upgrade or remove the stale `bd` (see
+[Wrong version of bd running](#wrong-version-of-bd-running)), or put the
+directory of the `bd` you use first on the `PATH` your git client starts with.
+For a GUI client, that is the `PATH` of its login environment, not your shell
+startup file. Then run `bd hooks install` again: it prints no warning once
+`PATH` selects this `bd`, a link to it, or a launcher installed beside it (as
+an npm install's `bd` is). A wrapper script or shim in another directory, such
+as a version manager's, is a different file, so it still draws the warning
+even when it runs this `bd`; the version check above tells the two apart.
+
+**Skipped export or failed export?** The pre-commit export runs only when
+`export.auto` is on and the commit stages a path under `.beads/`. A commit of
+code alone skips it silently and leaves `.beads/issues.jsonl` unchanged; that
+is expected. A `beads: pre-commit export warning: …` line means the export did
+run and its `bd export` child failed, often because it could not open the
+database. To see which happened, run the commit with debug logging:
+
+```bash
+BD_DEBUG=1 git commit ...
+# pre-commit: skipping JSONL export — no staged .beads paths   <- skipped
+# pre-commit: exporting JSONL to …                             <- ran
 ```
 
 ### Hook timeout kills chained pre-commit hooks
@@ -534,6 +696,9 @@ Current sections run your chained hook without a beads deadline. Only beads'
 own `bd export` and `bd import` steps are bounded by `BEADS_HOOK_TIMEOUT`
 (default 300 seconds); see
 [Hook Timeout](/reference/git-integration#hook-timeout).
+
+To skip hooks for one operation on purpose, use `git commit --no-verify` or
+`git push --no-verify`.
 
 ### Permission denied on git hooks
 

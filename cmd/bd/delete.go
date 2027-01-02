@@ -11,7 +11,6 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/steveyegge/beads/internal/metrics"
 	"github.com/steveyegge/beads/internal/storage"
-	storeissueops "github.com/steveyegge/beads/internal/storage/issueops"
 	"github.com/steveyegge/beads/internal/types"
 	"github.com/steveyegge/beads/internal/ui"
 	"github.com/steveyegge/beads/internal/utils"
@@ -193,7 +192,12 @@ Force: Delete and orphan dependents
 				}
 				return HandleError("previewing deletion: %v", err)
 			}
-			if jsonOutput || isQuiet() {
+			// The remote delete role already returned the exact preview. Its
+			// backend cannot enumerate the local graph for additional hints.
+			if selectedLogin.Load() != nil && !jsonOutput && !isQuiet() && !dryRun {
+				fmt.Println("To confirm, repeat the same remote selection and IDs with --force.")
+			}
+			if jsonOutput || isQuiet() || selectedLogin.Load() != nil {
 				return outputDeletionPreview([]string{issueID}, map[string]*types.Issue{issueID: issue}, false, dryRun, &result, nil, jsonOutput)
 			}
 			return renderSingleDeletePreview(ctx, activeStore, issueID, issue, dryRun, result)
@@ -266,9 +270,9 @@ func renderSingleDeletePreview(
 	if err != nil {
 		return HandleError("getting dependency records: %v", err)
 	}
-	// The role's own citation rule, not a second copy: a preview naming a
+	// The deletion's own citation rule, not a second copy: a preview naming a
 	// different set of neighbors than the deletion rewrites is worse than none.
-	re := storeissueops.DeletedReferencePattern(issueID)
+	cites := func(text string) bool { return types.CitesID(text, issueID) }
 
 	fmt.Printf("\n%s\n", ui.RenderFail("⚠️  DELETE PREVIEW"))
 	fmt.Printf("\nIssue to delete:\n")
@@ -287,10 +291,8 @@ func renderSingleDeletePreview(
 		fmt.Printf("\nConnected issues where text references will be updated:\n")
 		issuesWithRefs := 0
 		for id, connIssue := range connectedIssues {
-			hasRefs := re.MatchString(connIssue.Description) ||
-				(connIssue.Notes != "" && re.MatchString(connIssue.Notes)) ||
-				(connIssue.Design != "" && re.MatchString(connIssue.Design)) ||
-				(connIssue.AcceptanceCriteria != "" && re.MatchString(connIssue.AcceptanceCriteria))
+			hasRefs := cites(connIssue.Description) || cites(connIssue.Notes) ||
+				cites(connIssue.Design) || cites(connIssue.AcceptanceCriteria)
 			if hasRefs {
 				fmt.Printf("  %s: %s\n", id, connIssue.Title)
 				issuesWithRefs++
@@ -470,7 +472,9 @@ func deleteBatchReporting(issueIDs []string, force, dryRun, cascade, jsonOutput 
 		}
 		if !dryRun && !jsonOutput && !isQuiet() {
 			fmt.Printf("\n%s\n", ui.RenderWarn("This operation cannot be undone!"))
-			if cascade {
+			if selectedLogin.Load() != nil {
+				fmt.Println("To confirm, repeat the same remote selection and IDs with --force.")
+			} else if cascade {
 				fmt.Printf("To proceed with cascade deletion, run: %s\n",
 					ui.RenderWarn("bd delete "+strings.Join(resolvedIDs, " ")+" --cascade --force"))
 			} else {
@@ -676,6 +680,9 @@ func readIssueIDsFromFile(filename string) ([]string, error) {
 		// Skip empty lines and comments
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
+		}
+		if strings.HasPrefix(line, "//") {
+			return nil, fmt.Errorf("use positional arguments for qualified delete IDs")
 		}
 		ids = append(ids, line)
 	}

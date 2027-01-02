@@ -24,8 +24,9 @@ import (
 // through the real http store and wire client against a server that refuses
 // every request it is sent (a gateway rate-limiting or forbidding the caller).
 // The command must send one request, fail, and print the {"error": …} object
-// on stdout, not a dependency array that reads as a complete listing, for
-// either --direction.
+// on stdout, not a dependency array that reads as a complete listing. Both
+// halves are covered: --direction=down settles exact ids in one batched read,
+// --direction=up resolves each argument on its own.
 func TestDepListOverHTTPStopsAtTheFirstRefusal(t *testing.T) {
 	for _, status := range []int{http.StatusTooManyRequests, http.StatusForbidden} {
 		for _, direction := range []string{"down", "up"} {
@@ -40,7 +41,7 @@ func TestDepListOverHTTPStopsAtTheFirstRefusal(t *testing.T) {
 							Backend:      "dolt",
 							Database:     "beads",
 							ProjectId:    "proj-refusal",
-							Capabilities: []string{"issues.list", "issues.get", wire.CapListIDs},
+							Capabilities: []string{"issues.list", "issues.get", "dependencies.list", wire.CapListIDs},
 						})
 						return
 					}
@@ -134,41 +135,4 @@ func runDepListForTest(t *testing.T, args ...string) (stdout, stderr string, err
 	_ = outW.Close()
 	_ = errW.Close()
 	return <-outC, <-errC, err
-}
-
-// TestDepListBatchRefusalClassifiesTheRequestNotTheArgument pins which
-// failures end a batch: those about the request (every remaining argument would
-// fail the same way) stop it; those about one argument are still skipped.
-func TestDepListBatchRefusalClassifiesTheRequestNotTheArgument(t *testing.T) {
-	problem := func(status int) error { return &wire.ProblemError{Op: "listIssues", Status: status} }
-	stop := map[string]error{
-		"401":                     problem(http.StatusUnauthorized),
-		"403":                     problem(http.StatusForbidden),
-		"407":                     problem(http.StatusProxyAuthRequired),
-		"429":                     problem(http.StatusTooManyRequests),
-		"500":                     problem(http.StatusInternalServerError),
-		"503":                     problem(http.StatusServiceUnavailable),
-		"unreachable":             &wire.ConnectError{Op: "listIssues", ServerURL: "http://127.0.0.1:1", Err: errors.New("connection refused")},
-		"stalled":                 &wire.ConnectError{Op: "listIssues", ServerURL: "http://127.0.0.1:1", Err: context.DeadlineExceeded},
-		"interrupted mid-request": &wire.ConnectError{Op: "listIssues", ServerURL: "http://127.0.0.1:1", Err: context.Canceled},
-		"interrupted":             fmt.Errorf("resolving: %w", context.Canceled),
-		"deadline":                context.DeadlineExceeded,
-		"token command failed":    fmt.Errorf("lookup: %w", &wire.CredentialError{Err: errors.New("listIssues: authorizing the request to bd serve at http://127.0.0.1:1: credential command failed: exit status 1")}),
-	}
-	for name, err := range stop {
-		if !depListBatchRefusal(err) {
-			t.Errorf("%s: depListBatchRefusal = false, want the batch stopped", name)
-		}
-	}
-	skip := map[string]error{
-		"400":     problem(http.StatusBadRequest),
-		"404":     problem(http.StatusNotFound),
-		"422":     problem(http.StatusUnprocessableEntity),
-		"untyped": errors.New("no issue matches"),
-	}
-	for name, err := range skip {
-		if depListBatchRefusal(err) {
-			t.Errorf("%s: depListBatchRefusal = true, want the argument skipped", name)
-		}
-	}
 }

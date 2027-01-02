@@ -149,6 +149,7 @@ go_test(
         "install_dolt_test.go",
         "install_sh_test.go",
         "oracle_a_script_test.go",
+        "os_keychain_script_test.go",
         "pr_preflight_test.go",
         "pre_push_suite_test.go",
         "pull_dolt_image_test.go",
@@ -316,6 +317,7 @@ go_test(
 go_test(
     name = "tracked_files_test",
     srcs = [
+        "audit_sidecar_docs_test.go",
         "repo_helpers_test.go",
         "tracked_files_test.go",
     ],
@@ -337,6 +339,21 @@ go_test(
         "//:RELEASING.md",
         "//:docs/getting-started/installation.md",
         "//cmd/bd:store_factory_server_mode.go",
+    ],
+    deps = ["//internal/testutil/bazeltest"],
+)
+
+# The upgrade notes for the is_blocked repair of migration 0075 (#7037).
+go_test(
+    name = "is_blocked_repair_docs_test",
+    srcs = [
+        "is_blocked_repair_docs_test.go",
+        "repo_helpers_test.go",
+    ],
+    data = [
+        "//:CHANGELOG.md",
+        "//:docs/getting-started/upgrading.md",
+        "//:engdocs/cli-compatibility.md",
     ],
     deps = ["//internal/testutil/bazeltest"],
 )

@@ -212,3 +212,16 @@ func TestHookWorkRun(t *testing.T) {
 		}
 	})
 }
+
+// TestBDHookWorkRunsThisBD pins that the hook lanes start the bd that is
+// running, not the one PATH selects: an older bd earlier on git's PATH cannot
+// open the database this one wrote (GH#5922).
+func TestBDHookWorkRunsThisBD(t *testing.T) {
+	original := hookSubprocessBinary
+	t.Cleanup(func() { hookSubprocessBinary = original })
+	hookSubprocessBinary = func() string { return "/installed/this-bd" }
+
+	if got := bdHookWork(t.TempDir(), "export").path; got != "/installed/this-bd" {
+		t.Errorf("hook child = %q, want the running bd", got)
+	}
+}

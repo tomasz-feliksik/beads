@@ -70,10 +70,12 @@ Sync & Data:
   vc                Version control operations
 
 Setup & Configuration:
+  auth              Inspect and manage the credential bd sends to an HTTP server
   bootstrap         Non-destructive database setup for fresh clones and recovery
   config            Manage configuration settings
-  connect           Attach this workspace to a remote bd serve over HTTP
+  connect           Connect this directory to a named remote or a service URL
   context           Show effective backend identity and repository context
+  disconnect        Disconnect this directory from a named remote or service URL
   dolt              Configure Dolt database settings
   forget            Remove a persistent memory
   hooks             Manage git hooks for beads integration
@@ -88,6 +90,7 @@ Setup & Configuration:
   quickstart        Quick start guide for bd
   recall            Retrieve a specific memory
   remember          Store a persistent memory
+  remote            Manage personal HTTP and BDP services
   setup             Setup integration with AI editors
   where             Show active beads location
 
@@ -112,9 +115,15 @@ Maintenance:
 
 Integrations & Advanced:
   admin             Administrative commands for database maintenance
+  asbuilt           Experimental: bd's as-built v0 operations, as commands built from the service's reflection
+  bdp               Experimental: the BDP primitives, one command each, against any BDP service
+  call              Call any operation of the BDP service this workspace is connected to (bd bdp call)
   jira              Jira integration commands
   linear            Linear integration commands
+  pull              Experimental: stream a channel's events from the connected BDP service (bd bdp pull)
+  reflect           Experimental: list the package members the connected BDP service offers
   repo              Manage multiple repository configuration
+  stdlib            Experimental: the BDP standard library's operations, as commands built from the service's reflection
 
 Additional Commands:
   ado               Azure DevOps integration commands
@@ -144,7 +153,7 @@ Additional Commands:
 Flags:
       --actor string              Actor name for audit trail (default: $BEADS_ACTOR, git user.name, $USER)
       --cpu-profile               Generate CPU profile for performance analysis
-      --database string           Run against a different server database for this invocation, without changing the project's configured database (proxied-server mode only)
+      --database string           Run against a different server database for this invocation, without changing the project's configured database (proxied-server mode only). Refused when it holds another beads project; a database with no beads project identity is allowed; set BEADS_SKIP_IDENTITY_CHECK=1 to override. Team-server workspaces always check identity
       --db string                 Database path (default: auto-discover .beads/*.db). In proxied-server mode, a value that isn't an existing path is treated as a database name override (see --database)
   -C, --directory string          Change to this directory before running the command (like git -C)
       --dolt-auto-commit string   Dolt auto-commit policy (off|on|batch). 'on': commit after each write. 'batch': defer commits to bd dolt commit; uncommitted changes persist in the working set until then (a live batch-mode bd process also flushes on SIGTERM/SIGHUP, except in proxied-server mode, where bd dolt commit is the only flush point). In proxied-server mode the deferral covers the writes the CLI makes on that route, including config and version metadata; explicit commit points (bd batch, bd mol bond/pour/squash, bd mol wisp create, and the wisp half of bd mol burn) still commit, and a bd serve process on the same database is unaffected. Default: on. Override via config key dolt.auto-commit
@@ -156,6 +165,7 @@ Flags:
       --no-color                  Disable color output (also: NO_COLOR=1 or CLICOLOR=0)
   -q, --quiet                     Suppress non-essential output (errors only)
       --readonly                  Read-only mode: block write operations (for worker sandboxes)
+  -R, --remote string             Use a named service for this command
       --sandbox                   Sandbox mode: disables Dolt auto-push
   -v, --verbose                   Enable verbose/debug output
   -V, --version                   Print version information

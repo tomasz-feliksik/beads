@@ -199,6 +199,32 @@ Examples:
 			}
 		}
 
+		// GH#7034: a BEADS_DIR that names the project root of an initialized
+		// workspace is a slip for its .beads, not a place to set a database
+		// up. Discovery returns such a root as the workspace when it holds a
+		// config.yaml, a metadata.json or a database file of its own, and the
+		// refs/dolt/data branch below takes it as the target when discovery
+		// returns nothing. Either way the plan then ran against the root with
+		// the metadata of the workspace in the root's parent directory, if
+		// one was there, and created or cloned a database beside the real
+		// one. A config.json of the project's own in the root was loaded as
+		// legacy metadata and replaced by a metadata.json, by --dry-run too.
+		// Bootstrap refuses as every other command run there does, with the
+		// note that names the directory meant, ahead of discovery, the
+		// metadata load and the repair. The root pre-run has by then read
+		// the root's config.yaml and .env where discovery takes the root for
+		// a workspace; it writes nothing.
+		if workspace, slip := beads.ProjectRootNamedAsBeadsDir(os.Getenv("BEADS_DIR")); slip {
+			if jsonOutput {
+				if err := outputJSON(beadsDirAtProjectRootBootstrapPayload(os.Getenv("BEADS_DIR"), workspace)); err != nil {
+					return err
+				}
+				return SilentExit()
+			}
+			printNoDatabaseRefusal()
+			return SilentExit()
+		}
+
 		// Find beads directory
 		beadsDir := beads.FindBeadsDir()
 		if beadsDir == "" {
@@ -429,6 +455,18 @@ func noWorkspaceBootstrapPayload() map[string]interface{} {
 		"reason":     activeWorkspaceNotFoundError(),
 		"suggestion": diagHint(),
 	}
+}
+
+// beadsDirAtProjectRootBootstrapPayload is the --json form of the refusal for
+// a BEADS_DIR that names a project root, named, when the workspace is in the
+// .beads directory inside it, workspace (GH#7034). It is the no-workspace
+// payload, with a suggestion that names the directory meant in place of one
+// that says to run bd init.
+func beadsDirAtProjectRootBootstrapPayload(named, workspace string) map[string]interface{} {
+	payload := noWorkspaceBootstrapPayload()
+	payload["suggestion"] = "BEADS_DIR is set to " + remedy.PrintedValue(named) +
+		", which holds no beads workspace; set it to " + remedy.PrintedValue(workspace) + ", or unset it"
+	return payload
 }
 
 func requireBootstrapDoltBackend(cfg *configfile.Config, beadsDir string) error {
@@ -1538,14 +1576,14 @@ func executeSyncAction(ctx context.Context, plan BootstrapPlan, cfg *configfile.
 				unit = "migration"
 			}
 			return fmt.Errorf("clone from %s succeeded, but the database needs %d schema %s (v%d -> v%d) that bd will not auto-apply to a remote-backed database (#4259)",
-				remedy.PrintedValue(plan.SyncRemote), gateErr.Pending, unit, gateErr.CurrentVersion, gateErr.LatestVersion)
+				remedy.PrintedValue(redactRemoteURL(plan.SyncRemote)), gateErr.Pending, unit, gateErr.CurrentVersion, gateErr.LatestVersion)
 		}
 		// A Dolt below bd's minimum (the server the clone landed on, or the
 		// dolt binary the open would start one with) refuses every later
 		// command the same way, so this is no missing-wisp-table warning:
 		// report it rather than a usable workspace.
 		if errors.Is(err, doltversion.ErrBelowRequiredMin) {
-			return fmt.Errorf("open the database cloned from %s: %w", remedy.PrintedValue(plan.SyncRemote), err)
+			return fmt.Errorf("open the database cloned from %s: %w", remedy.PrintedValue(redactRemoteURL(plan.SyncRemote)), err)
 		}
 		// Non-fatal: wisp tables will be created on the next command that
 		// opens the store. Warn so the user knows to retry if they hit
@@ -1593,13 +1631,26 @@ func printInitJoinGuidance(w io.Writer, e *schema.RemoteMigrateGateError) {
 	if e.Decision != "shared-no-remote" {
 		return
 	}
+	// GH#6656: a proxied front door refuses the bare verb, so a refusal
+	// marked proxied names the forced form. Defensive today: the only caller
+	// is init's non-proxied path, which opens through newDoltStore (that
+	// refuses a proxied config with errProxiedStoreUnrouted, and proxied init
+	// returns from runInitProxiedServer before it), and only the uow provider
+	// sets Proxied. So no refusal that reaches here is marked. The branch
+	// keeps the guidance from naming the refused bare verb if a proxied open
+	// ever does. It keys on the refusing open, not on the workspace the
+	// guidance points the operator at, whose mode is unknown here.
+	consent := schema.SharedConsentCommand
+	if e.Proxied {
+		consent = schema.SharedConsentCommandForced
+	}
 	fmt.Fprintf(w,
 		"\n  This workspace was NOT created — bd init stopped before writing\n"+
 			"  .beads/metadata.json, so `%s` cannot be run from here yet.\n"+
 			"  Either run it from a workspace already set up against this server, or\n"+
 			"  join and migrate in one step once every client is upgraded:\n"+
 			"        %s=1 bd init …\n",
-		schema.SharedConsentCommand, schema.AllowRemoteMigrateEnv)
+		consent, schema.AllowRemoteMigrateEnv)
 }
 
 // printBootstrapRemoteBehindGuidance explains a remote-migrate gate refusal in
@@ -1615,7 +1666,7 @@ func printBootstrapRemoteBehindGuidance(w io.Writer, e *schema.RemoteMigrateGate
 		unit = "migration"
 	}
 	fmt.Fprintf(w, "\nThe database cloned from %s needs %d schema %s (v%d -> v%d).\n",
-		remedy.PrintedValue(syncRemote), e.Pending, unit, e.CurrentVersion, e.LatestVersion)
+		remedy.PrintedValue(redactRemoteURL(syncRemote)), e.Pending, unit, e.CurrentVersion, e.LatestVersion)
 	fmt.Fprint(w,
 		"  bd will not migrate it automatically: migrating clones independently forks\n"+
 			"  the schema so `bd dolt pull` can no longer merge (#4259).\n"+
@@ -1623,7 +1674,7 @@ func printBootstrapRemoteBehindGuidance(w io.Writer, e *schema.RemoteMigrateGate
 			"  Re-running `"+rerunCmd+"` will NOT fix this — the remote itself is behind.\n"+
 			"  Choose one:\n"+
 			"    • This machine is the designated migrator (exactly ONE machine should be):\n"+
-			"        bd migrate --force\n"+
+			"        "+schema.SharedConsentCommandForced+"\n"+
 			"        bd dolt push\n"+
 			"      then other machines re-run `bd bootstrap` to adopt the migrated database.\n"+
 			"    • Another machine is the designated migrator: wait for it to push, then\n"+
@@ -1681,7 +1732,7 @@ func finalizeSyncedBootstrap(beadsDir, syncRemote string, cfg *configfile.Config
 		return fmt.Errorf("write metadata.json: %w", err)
 	}
 
-	if err := createConfigYaml(beadsDir, false, ""); err != nil {
+	if err := createConfigYaml(beadsDir); err != nil {
 		return fmt.Errorf("create config.yaml: %w", err)
 	}
 	if err := ensureBeadsGitignore(beadsDir); err != nil {
@@ -1694,6 +1745,7 @@ func finalizeSyncedBootstrap(beadsDir, syncRemote string, cfg *configfile.Config
 		if err := config.SetYamlConfigInDir(beadsDir, "sync.remote", syncRemote); err != nil {
 			return fmt.Errorf("persist sync.remote to config.yaml: %w", err)
 		}
+		warnRecordedRemoteURLCredentialsIn(beadsDir, syncRemote)
 	}
 
 	return nil
@@ -1821,7 +1873,7 @@ func cloneViaEmbedded(ctx context.Context, beadsDir, remoteURL, dbName string) e
 	if err := versioncontrolops.DoltClone(ctx, db, remoteURL, dbName, os.Getenv("DOLT_REMOTE_USER")); err != nil {
 		return fmt.Errorf("clone from remote: %w", err)
 	}
-	fmt.Fprintf(os.Stderr, "Synced database from %s\n", remoteURL)
+	fmt.Fprintf(os.Stderr, "Synced database from %s\n", redactRemoteURL(remoteURL))
 	return nil
 }
 
@@ -1859,7 +1911,7 @@ func cloneViaServer(ctx context.Context, remoteURL, dbName string, ep bootstrapS
 		return fmt.Errorf("clone from remote via server: %w", err)
 	}
 	fmt.Fprintf(os.Stderr, "Synced database from %s (via server at %s)\n",
-		remedy.PrintedValue(remoteURL), remedy.PrintedValue(ep.serverLocation()))
+		remedy.PrintedValue(redactRemoteURL(remoteURL)), remedy.PrintedValue(ep.serverLocation()))
 	return nil
 }
 
@@ -2051,7 +2103,7 @@ func cloneViaCLI(ctx context.Context, beadsDir, remoteURL, dbName string) error 
 		return fmt.Errorf("sync from remote: %w", err)
 	}
 	if synced {
-		fmt.Fprintf(os.Stderr, "Synced database from %s\n", remedy.PrintedValue(remoteURL))
+		fmt.Fprintf(os.Stderr, "Synced database from %s\n", remedy.PrintedValue(redactRemoteURL(remoteURL)))
 	}
 	return nil
 }
@@ -2088,9 +2140,9 @@ func cloneIntoOwnedDataDir(ctx context.Context, doltDir, remoteURL, dbName strin
 	if !synced {
 		return fmt.Errorf("did not clone %s: the Dolt data directory %s already holds a Dolt database; "+
 			"bd's server for this workspace serves that directory, so run bd commands against it, or move it aside and re-run bd bootstrap",
-			remedy.PrintedValue(remoteURL), remedy.PrintedValue(doltDir))
+			remedy.PrintedValue(redactRemoteURL(remoteURL)), remedy.PrintedValue(doltDir))
 	}
-	fmt.Fprintf(os.Stderr, "Synced database from %s (into %s)\n", remedy.PrintedValue(remoteURL), remedy.PrintedValue(doltDir))
+	fmt.Fprintf(os.Stderr, "Synced database from %s (into %s)\n", remedy.PrintedValue(redactRemoteURL(remoteURL)), remedy.PrintedValue(doltDir))
 	return nil
 }
 

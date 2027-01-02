@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/steveyegge/beads/internal/configfile"
@@ -25,14 +26,22 @@ import (
 type Topology struct {
 	Database   string
 	TeamServer bool
-	// ExpectedProjectID is the workspace identity a team-server open asserts
-	// against the shared database. Empty means nothing to assert: either the
-	// caller adopts (AdoptWorkspaceIdentity), or the workspace is not
-	// team-server managed. Server mode never sets TeamServer, so it leaves
-	// this empty too.
+	// ExpectedProjectID is the workspace identity the open asserts against
+	// the selected database: always for a team-server workspace, and for a
+	// plain proxied workspace only on a --database/--db excursion to a
+	// database other than the configured one (see ResolveProxiedTopology).
+	// Empty means nothing to assert: the caller adopts
+	// (AdoptWorkspaceIdentity), or a plain workspace opens its configured
+	// database. Server mode never sets it.
 	ExpectedProjectID string
 	ProxyPort         int
 	ProxyIdle         time.Duration
+	// ProxyHeldByOpener keeps a proxy this open spawns up for as long as the
+	// opening process lives (uow.WithProxyHeldByOpener,
+	// gastownhall/beads#8985); ProxyIdle then applies once that process is
+	// gone. Only `bd serve`'s server-mode topology sets it. A proxied
+	// workspace's topology never does.
+	ProxyHeldByOpener bool
 	External          *configfile.ExternalDoltConfig
 	RootPassword      string
 }
@@ -72,6 +81,21 @@ func ResolveProxiedTopology(beadsDir, databaseOverride string, posture IdentityP
 					configfile.ConfigFileName)
 			}
 		}
+	}
+	// A plain (non-team-server) workspace asserts its identity only on an
+	// explicit excursion: a --database/--db override naming a database other
+	// than the configured one (gastownhall/beads#5572). Opening the configured
+	// database compares nothing, because plain init does not persist an
+	// identity it adopted from an existing database, so a co-tenant
+	// workspace's local ID can be stale; asserting it there would refuse
+	// workspaces that work today. Schema names compare case-insensitively,
+	// matching MySQL. BEADS_SKIP_IDENTITY_CHECK=1 is the deliberate
+	// cross-project hatch, as on the pre-open check in cmd/bd/main.go; it
+	// never reaches the team-server guard, which stays strict.
+	if !topology.TeamServer && (databaseOverride == "" ||
+		strings.EqualFold(databaseOverride, topology.Database) ||
+		os.Getenv("BEADS_SKIP_IDENTITY_CHECK") == "1") {
+		topology.ExpectedProjectID = ""
 	}
 	if databaseOverride != "" {
 		topology.Database = databaseOverride

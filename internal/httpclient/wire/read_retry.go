@@ -78,7 +78,7 @@ func readRetryJitterDefault(n time.Duration) time.Duration {
 	if n <= 0 {
 		return 0
 	}
-	return rand.N(n) // #nosec G404 -- retry jitter, not a secret
+	return rand.N(n) //nolint:gosec // G404: jitter for retry backoff does not need crypto rand
 }
 
 // readRetryJitter is readRetryJitterDefault, as a variable so a test can make
@@ -135,10 +135,17 @@ var readRetrySleep = func(ctx context.Context, d time.Duration) error {
 // The caller decides what is replayable; RetryRead does not look at the
 // request. Wrapping a write in it would resend that write.
 func RetryRead(ctx context.Context, send func() error) error {
+	return retryBounded(ctx, send, RetryableRead)
+}
+
+// retryBounded is the one bounded retry loop: it sends again while retryable
+// says the answer is one to come back to, within the attempt and wait budgets
+// above. RetryRead and RetryNotForwarded differ only in retryable.
+func retryBounded(ctx context.Context, send func() error, retryable func(error) (*ProblemError, bool)) error {
 	err := send()
 	var sleptBase time.Duration
 	for attempt := 0; attempt < MaxReadAttempts-1; attempt++ {
-		prob, retry := RetryableRead(err)
+		prob, retry := retryable(err)
 		if !retry {
 			return err
 		}

@@ -26,7 +26,7 @@ func TestE2E_ConnectRecordsTheProjectPrefix(t *testing.T) {
 
 	t.Run("absent locally: recorded", func(t *testing.T) {
 		workspace := t.TempDir()
-		connect := runBD(t, bin, workspace, nil, "connect", "http://"+addr, "--json")
+		connect := runBD(t, bin, workspace, nil, e2eConnect(addr, "--json")...)
 		if connect.code != 0 {
 			t.Fatalf("bd connect failed (exit %d): stdout=%s stderr=%s", connect.code, connect.stdout, connect.stderr)
 		}
@@ -61,7 +61,7 @@ func TestE2E_ConnectRecordsTheProjectPrefix(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(beadsDir, "config.yaml"), before, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		connect := runBD(t, bin, workspace, nil, "connect", "http://"+addr, "--json")
+		connect := runBD(t, bin, workspace, nil, e2eConnect(addr, "--json")...)
 		if connect.code != 0 {
 			t.Fatalf("bd connect failed (exit %d): stdout=%s stderr=%s", connect.code, connect.stdout, connect.stderr)
 		}
@@ -84,7 +84,7 @@ func TestE2E_ConnectRecordsTheProjectPrefix(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(beadsDir, "config.yaml"), before, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		connect := runBD(t, bin, workspace, nil, "connect", "http://"+addr)
+		connect := runBD(t, bin, workspace, nil, e2eConnect(addr)...)
 		if connect.code == 0 {
 			t.Fatalf("bd connect over a different local prefix succeeded; want a refusal: stdout=%s", connect.stdout)
 		}

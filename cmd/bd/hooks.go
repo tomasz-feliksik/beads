@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -23,6 +24,44 @@ import (
 	"github.com/steveyegge/beads/internal/ui"
 	"github.com/steveyegge/beads/internal/utils"
 )
+
+// errHooksNotManaged is what every git hook writer returns, before it touches
+// anything, in a repository that sets hooks.manage: false, wrapped with where
+// the setting comes from and how to undo it there (refuseUnmanagedHooks). An
+// explicit `bd hooks install` or `bd migrate hooks --apply` reports it and
+// exits non-zero; implicit installers (bd init, bd config apply) check
+// config.HooksManaged first and skip with one informational line.
+var errHooksNotManaged = errors.New("git hooks are not managed by bd in this repository")
+
+// hooksNotManagedNote is the one informational line an implicit installer
+// prints when it skips hook installation for hooks.manage: false.
+const hooksNotManagedNote = "Git hooks not managed by bd (hooks.manage=false); skipped hook installation"
+
+// refuseUnmanagedHooks returns errHooksNotManaged when hooks.manage is false
+// for the workspace at beadsDir ("" for the workspace this process loaded).
+func refuseUnmanagedHooks(beadsDir string) error {
+	setting := config.ResolveManageSetting(beadsDir, config.HooksManageKey)
+	if setting.Managed {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", errHooksNotManaged, hooksManageRemedy(setting))
+}
+
+// hooksManageRemedy names the layer that sets hooks.manage to false and the
+// change that lets bd manage the hooks again. `bd config set` writes only the
+// workspace's tracked config.yaml, so it is the remedy for that layer alone:
+// under the environment variable or a config.local.yaml the next install would
+// still refuse, after a change every clone of the repository pulls.
+func hooksManageRemedy(setting config.ManageSetting) string {
+	switch setting.Layer {
+	case config.ManageEnv:
+		return fmt.Sprintf("%s=%s turns hooks.manage off; to let bd manage them again, unset %s", setting.Source, setting.Value, setting.Source)
+	case config.ManageWorkspace:
+		return fmt.Sprintf("hooks.manage is false in %s; to let bd manage them again, run in that workspace: bd config set hooks.manage true", setting.Source)
+	default:
+		return fmt.Sprintf("hooks.manage is false in %s; to let bd manage them again, set it to true there", setting.Source)
+	}
+}
 
 // managedHookNames lists the git hooks managed by beads.
 // Hook content is generated dynamically by generateHookSection().
@@ -55,16 +94,24 @@ func hookSectionEndLine() string {
 // via 'bd hooks run', and propagates exit codes — without preventing any user
 // content after the section from executing on success.
 //
-// The section is deliberately thin: bd's status passes through unchanged, so
-// the chained hook's verdict reaches git as it is. Bounding the work that can
-// stall is bd's job (hookWork, in hooks_work.go), not the shell's.
+// Missing bd (GH#6751): bd hooks run is what runs the chained <hook>.old
+// (runChainedHook), so with bd off PATH (a GUI client, cron, a minimal shell)
+// the section runs that chain itself, found beside the hook through $0, with
+// the hook's own argv and stdin and BD_GIT_HOOK=1, as runChainedHook would,
+// and fails only when the chain fails. A chain that is absent, not a regular
+// executable file, or a beads callback (hookChainClassifier) is skipped. It
+// uses shell builtins alone and no shell function, since zsh rebinds $0
+// inside one.
 //
-// If the beads database is not initialized (exit code 3), the hook exits
-// successfully with a warning so that git operations are not blocked
-// (GH#2449).
+// The section is deliberately thin: every status of bd hooks run, 3 included,
+// passes through unchanged, so the chained hook's verdict reaches git as it is.
+// The hooks command never opens a store (noDbCommands), so a 3 is the chained
+// hook's own status and not "database not initialized". Bounding the work that
+// can stall is bd's job (hookWork, in hooks_work.go), not the shell's.
 func generateHookSection(hookName string) string {
 	return hookSectionBeginLine() + "\n" +
 		"# This section is managed by beads. Do not remove these markers.\n" +
+		"_bd_exit=0\n" +
 		"if command -v bd >/dev/null 2>&1; then\n" +
 		"  export BD_GIT_HOOK=1\n" +
 		"  if bd hooks run " + hookName + " \"$@\"; then\n" +
@@ -72,13 +119,70 @@ func generateHookSection(hookName string) string {
 		"  else\n" +
 		"    _bd_exit=$?\n" +
 		"  fi\n" +
-		"  if [ \"$_bd_exit\" -eq 3 ]; then\n" +
-		"    echo >&2 \"beads: database not initialized — skipping hook '" + hookName + "'\"\n" +
-		"    _bd_exit=0\n" +
+		"else\n" +
+		"  case \"$0\" in\n" +
+		"    */*) _bd_chain=\"${0%/*}/" + hookName + ".old\" ;;\n" +
+		"    *) _bd_chain=\"./" + hookName + ".old\" ;;\n" +
+		"  esac\n" +
+		"  if [ -f \"$_bd_chain\" ] && [ -x \"$_bd_chain\" ]; then\n" +
+		"    if [ -r \"$_bd_chain\" ]; then\n" +
+		hookChainClassifier("      ") +
+		"    fi\n" +
+		"  else\n" +
+		"    _bd_chain=\n" +
 		"  fi\n" +
-		"  if [ \"$_bd_exit\" -ne 0 ]; then exit \"$_bd_exit\"; fi\n" +
+		"  if [ -n \"$_bd_chain\" ]; then\n" +
+		"    export BD_GIT_HOOK=1\n" +
+		"    if \"$_bd_chain\" \"$@\"; then\n" +
+		"      _bd_exit=0\n" +
+		"    else\n" +
+		"      _bd_exit=$?\n" +
+		"    fi\n" +
+		"  fi\n" +
 		"fi\n" +
+		"if [ \"$_bd_exit\" -ne 0 ]; then exit \"$_bd_exit\"; fi\n" +
 		hookSectionEndLine() + "\n"
+}
+
+// hookShellWordChars is the ASCII word class of Go's regexp \b, spelled out
+// so a shell bracket expression does not depend on the locale's ranges.
+const hookShellWordChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+
+// hookChainClassifier returns the shell that clears $_bd_chain when the chain
+// file is a beads callback: running it would re-enter bd (or, for a renamed
+// generated section, the same fallback) instead of a gate of the user's
+// (GH#843, GH#1120). It mirrors runChainedHook's getHookVersion predicate,
+// IsBdHook or IsExternalIntegration, on the supported text shapes: the BEGIN
+// marker or a shim or inline marker anywhere, the legacy version marker at
+// column zero, and the bd hooks run delegation between ASCII word boundaries.
+// Unfamiliar spellings of the delegation, such as two spaces between words,
+// run instead (bd is missing, so they cannot recurse), and no claim is made
+// for lines past bufio.Scanner's limit. Each marker is assembled from split
+// quoted strings so the section never carries a second intact copy that
+// injectHookSection, removeHookSection, shouldPreserveHookContent or
+// doctor's marker count would read as a marker. The read is redirected from
+// the chain, so pre-push stdin reaches the chain untouched.
+func hookChainClassifier(indent string) string {
+	nonWord := "[!" + hookShellWordChars + "]"
+	lines := []string{
+		"_bd_p_begin='# --- BEGIN BEADS'' INTEGRATION'",
+		"_bd_p_shim='# bd''-shim'",
+		"_bd_p_version='# bd-hooks''-version: '",
+		"_bd_p_inline='# bd ''(beads)'",
+		"_bd_p_run='bd hooks'' run'",
+		"_bd_line=",
+		"while IFS= read -r _bd_line || [ -n \"$_bd_line\" ]; do",
+		"  case \"$_bd_line\" in",
+		"    \"$_bd_p_version\"*|*\"$_bd_p_begin\"*|*\"$_bd_p_shim\"*|*\"$_bd_p_inline\"*) _bd_chain=; break ;;",
+		"    \"$_bd_p_run\"|\"$_bd_p_run\"" + nonWord + "*|*" + nonWord + "\"$_bd_p_run\"|*" + nonWord + "\"$_bd_p_run\"" + nonWord + "*) _bd_chain=; break ;;",
+		"  esac",
+		"done < \"$_bd_chain\"",
+	}
+	var b strings.Builder
+	for _, line := range lines {
+		b.WriteString(indent + line + "\n")
+	}
+	return b.String()
 }
 
 // hookSectionBody returns the lines between the section's two marker lines. It
@@ -768,6 +872,9 @@ Installed hooks:
 				fmt.Printf("  - %s\n", hookName)
 			}
 		}
+		if !quietFlag {
+			warnHookPATHBinary()
+		}
 		return nil
 	},
 }
@@ -1092,6 +1199,11 @@ func installHooksWithContext(hookNames []string, force, shared, chain, beadsHook
 
 //nolint:unparam // force and chain remain accepted compatibility no-ops
 func installHooksAt(hookNames []string, force, shared, chain, beadsHooks bool, selected *initHooksContext) error {
+	// Every installer reaches this function, so the opt-out is enforced here,
+	// before any directory is created or any hook is read or written.
+	if err := refuseUnmanagedHooks(selected.selectedBeadsDir()); err != nil {
+		return err
+	}
 	var hooksDir string
 	if selected != nil {
 		hooksDir = selected.paths.HooksDir
@@ -2346,7 +2458,7 @@ func warnJSONLWithoutDoltRemote(reason string) {
 	if originURL, err := gitOriginGetURL(); err == nil && originURL != "" {
 		// The URL is the git origin, set by whoever cloned the repository:
 		// it goes into the command only as one shell word.
-		url, note := remedy.CommandArg(runtime.GOOS, normalizeRemoteURL(originURL), "<url>")
+		url, note := remedy.CommandArg(runtime.GOOS, redactRemoteURL(normalizeRemoteURL(originURL)), "<url>")
 		fmt.Fprintf(os.Stderr, "beads: repair: bd dolt remote add origin %s && bd dolt push%s\n", url, note)
 		return
 	}

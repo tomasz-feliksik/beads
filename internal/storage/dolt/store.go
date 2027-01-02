@@ -465,6 +465,19 @@ type Config struct {
 	// (openRemoteSync) and server mode alike.
 	RemoteSyncOpen bool
 
+	// RemoteSyncAdopt marks the one remote-sync open that may also adopt a
+	// remote another clone already migrated (gastownhall/beads#8974): before
+	// the migrate gate routes, the open fetches the default remote's branch
+	// (the fetch half of the pull, fetchTransport), and on a shared store the
+	// gate may then run its loss-free fast-forward to that remote
+	// (schema.FastForwardAdopter.ExplicitPull). cmd/bd sets it only for
+	// `bd dolt pull` of the default remote with remote sync enabled: never
+	// under dolt.local-only, whose pull must not touch the remote at all, and
+	// never for a pull of another remote, since consent to take that
+	// remote's history says nothing about this one. Honored only together
+	// with RemoteSyncOpen, in embedded (openRemoteSyncAdopt) and server mode.
+	RemoteSyncAdopt bool
+
 	// Server connection options
 	ServerSocket   string // Unix domain socket path (overrides Host/Port when set)
 	ServerHost     string // Server host (default: 127.0.0.1)
@@ -1375,12 +1388,30 @@ func (s *DoltStore) withRetryTx(ctx context.Context, fn func(tx *sql.Tx) error) 
 // which is required: txBeginner's one other implementer, *sql.Conn, is itself
 // the pinned session, there is no pool to hand back a different one.
 func (s *DoltStore) withRetryTxOn(ctx context.Context, beginner txBeginner, fn func(tx *sql.Tx) error) error {
+	pending, err := s.retryWriteTxOn(ctx, beginner, fn)
+	if err != nil {
+		return err
+	}
+	s.settleBlockedRecheck(ctx, pending)
+	return nil
+}
+
+// retryWriteTxOn is withRetryTxOn without its tail: once fn has committed it
+// hands back the dependents fn's unblocking writes recorded instead of
+// settling them. It is for a caller that mints the write's own Dolt commit
+// after the SQL transaction (runIssueOperationTxWithMessage) and must settle
+// only after that commit. The recheck's commit stages the whole issues table,
+// so a recheck that ran first would take the write's rows into its own commit
+// and leave the write's commit, and the message that carries its provenance,
+// with nothing to stage (gastownhall/beads#7035). The caller owns the settle:
+// a pending recheck that is dropped leaves the #6716 race unrepaired.
+func (s *DoltStore) retryWriteTxOn(ctx context.Context, beginner txBeginner, fn func(tx *sql.Tx) error) (issueops.BlockedRecheck, error) {
 	// Keep circuit admission at the transaction retry boundary. Calling
 	// withRetry from here would multiply retries and could replay a write after
 	// an indeterminate commit.
 	if !circuitWriteManaged(ctx) && s.breaker != nil && !s.breaker.Allow() {
 		doltMetrics.circuitRejected.Add(ctx, 1)
-		return ErrCircuitOpen
+		return issueops.BlockedRecheck{}, ErrCircuitOpen
 	}
 
 	bo := backoff.NewExponentialBackOff()
@@ -1436,10 +1467,9 @@ func (s *DoltStore) withRetryTxOn(ctx context.Context, beginner txBeginner, fn f
 		}
 		return backoff.Permanent(err)
 	}, backoff.WithContext(bo, ctx)); err != nil {
-		return err
+		return issueops.BlockedRecheck{}, err
 	}
-	logBlockedRecheckFailure(ctx, pending, s.recheckBlockedAfterCommit(ctx, pending))
-	return nil
+	return pending, nil
 }
 
 func (s *DoltStore) withWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
@@ -1524,7 +1554,7 @@ func (s *DoltStore) recheckBlockedAfterCommit(ctx context.Context, pending issue
 		// and the rolled-back attempt's verdict must not survive into the
 		// publication decision below (the closure contract on withRetryTx).
 		rowsChanged = false
-		result, err := issueops.RecomputeIsBlockedInTxWithResult(ctx, tx, pending.IssueIDs, pending.WispIDs)
+		result, err := issueops.RecomputeIsBlockedInTxWithResult(ctx, tx, pending.IssueIDs, pending.WispIDs, pending.Actor)
 		if err != nil {
 			return err
 		}
@@ -1752,7 +1782,18 @@ func (s *DoltStore) BackupSync(ctx context.Context, name string) error {
 		return err
 	}
 	defer db.Close()
-	return versioncontrolops.BackupSync(ctx, db, name)
+	// Acquire the connection before the CALL: a failure to reach the server
+	// is not the sync's failure, so it gets no server-environment note.
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("sync backup %s: %w", name, err)
+	}
+	defer conn.Close()
+	err = versioncontrolops.BackupSync(ctx, conn, name)
+	if s.serverMode {
+		err = WithBackupSyncServerEnvNote(ctx, s.db, name, err)
+	}
+	return err
 }
 
 // BackupRemove removes a configured Dolt backup destination.
@@ -3103,6 +3144,11 @@ func buildServerDSN(cfg *Config, database string) string {
 // cannot expose conflict-resolution tables to the caller; no pull runs here
 // now (bd-e2q8zs: pulls fetch and then merge the tracking ref).
 //
+// Only the statement's own failure is marked as a transfer failure
+// (remoteTransferError): DSN parse, dial and BEGIN fail before the server ran
+// anything, and a COMMIT failure follows a transfer that ran, so neither gets
+// the server-environment note.
+//
 // Audited for be-b0am's fresh-connection branch hazard: safe — but the two
 // callers are safe for different reasons, so the annotation names both.
 // federation.go's CALL DOLT_PUSH(?, ?) names the refspec explicitly. Its
@@ -3133,7 +3179,7 @@ func (s *DoltStore) execWithLongTimeout(ctx context.Context, query string, args 
 	}
 	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 		_ = tx.Rollback()
-		return doltremote.RedactError(err)
+		return remoteTransferFailure(doltremote.RedactError(err))
 	}
 	return tx.Commit()
 }
@@ -3142,6 +3188,10 @@ func (s *DoltStore) execWithLongTimeout(ctx context.Context, query string, args 
 // an explicit transaction. Push operations do not need the pull/merge conflict
 // handling above, and DOLT_PUSH has diverged from direct `dolt push` behavior
 // when wrapped in a SQL transaction.
+//
+// The connection is acquired before the statement runs, so only the
+// statement's own failure is marked as a transfer failure
+// (remoteTransferError); DSN parse and dial failures are not.
 //
 // Audited for be-b0am's fresh-connection branch hazard: safe. Every caller
 // passes s.branch explicitly as a CALL DOLT_PUSH(...) arg, so this fresh
@@ -3154,8 +3204,13 @@ func (s *DoltStore) execWithLongTimeoutNoTx(ctx context.Context, query string, a
 		return err
 	}
 	defer db.Close()
-	_, err = db.ExecContext(ctx, query, args...)
-	return doltremote.RedactError(err)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = conn.ExecContext(ctx, query, args...)
+	return remoteTransferFailure(doltremote.RedactError(err))
 }
 
 // oneShotConn opens a one-shot connection with the given read deadline
@@ -3608,19 +3663,40 @@ func initSchemaOnDB(ctx context.Context, db *sql.DB) (int, error) {
 	return initSchemaOnDBWithBootstrapHeal(ctx, db, nil, "")
 }
 
+// migrateUpWithLock is schema.MigrateUpWithLock, declared as a variable so a
+// test can stand in for a whole migration pass (its applied count, its error)
+// without scripting schema-private SQL. Same seam as uow.migrateUpWithLock.
+var migrateUpWithLock = schema.MigrateUpWithLock
+
 // initSchemaOnDBWithBootstrapHeal threads one-shot, incarnation-bound reset
 // authority into the migration lock. A nil capability always fails closed.
+//
+// A failed attempt discards its pinned session instead of returning it to the
+// pool (gastownhall/beads#6504): the failure may have left it mid-script (a
+// migration that died between `SET FOREIGN_KEY_CHECKS = 0` and its restore)
+// or pinned to its pre-statement catalog snapshot (be-bv7x), and
+// initSchemaOnDBWithRetryAndGateBootstrapHeal retries on this same pool.
+// database/sql drops a driver connection only on driver.ErrBadConn, reported
+// here through conn.Raw. A successful attempt keeps its session.
 func initSchemaOnDBWithBootstrapHeal(
 	ctx context.Context,
 	db *sql.DB,
 	bootstrapHeal *schema.FreshBootstrapHealCapability,
 	endpoint string,
-) (int, error) {
+) (applied int, err error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("schema: pin connection: %w", err)
 	}
-	defer conn.Close()
+	defer func() {
+		if err != nil {
+			// Cleanup results never replace the attempt's error or count; a
+			// session the lock release already discarded answers
+			// sql.ErrConnDone here, which changes nothing.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+		_ = conn.Close()
+	}()
 
 	var dbName string
 	if err := conn.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&dbName); err != nil {
@@ -3631,7 +3707,7 @@ func initSchemaOnDBWithBootstrapHeal(
 	if bootstrapHeal != nil {
 		opts = append(opts, schema.WithFreshBootstrapHeal(bootstrapHeal, endpoint))
 	}
-	applied, err := schema.MigrateUpWithLock(ctx, conn, dbName, opts...)
+	applied, err = migrateUpWithLock(ctx, conn, dbName, opts...)
 	if err != nil {
 		return applied, fmt.Errorf("schema migration: %w", err)
 	}
@@ -3842,6 +3918,12 @@ func (s *DoltStore) initSchema(ctx context.Context, bootstrapHeal *schema.FreshB
 	// has actually advanced; any execution failure (dirty working set raced
 	// in, non-fast-forward, concurrent writer) falls back to the plain
 	// destructive adopt directive instead of forcing the write.
+	//
+	// fastForwarded records that the gate moved HEAD to the remote's
+	// migrated history. That changes the schema under any connection pooled
+	// before this open, exactly as a migration does, so it asks for the same
+	// pool rebuild below even when nothing is left for MigrateUp.
+	fastForwarded := false
 	adopt := &schema.FastForwardAdopter{
 		IsStrictAncestor: func(ctx context.Context, db schema.DBConn, ref string) (bool, error) {
 			return versioncontrolops.LocalIsStrictAncestorOf(ctx, db, ref)
@@ -3857,7 +3939,11 @@ func (s *DoltStore) initSchema(ctx context.Context, bootstrapHeal *schema.FreshB
 			return versioncontrolops.WorkingSetClean(ctx, db)
 		},
 		FastForward: func(ctx context.Context, db schema.DBConn, ref string) error {
-			return versioncontrolops.FastForwardAdopt(ctx, db, ref)
+			if err := versioncontrolops.FastForwardAdopt(ctx, db, ref); err != nil {
+				return err
+			}
+			fastForwarded = true
+			return nil
 		},
 		// s.initSchema is only ever invoked from the writable-open path (the
 		// caller guards it on !cfg.ReadOnly), so this is always false in
@@ -3865,6 +3951,32 @@ func (s *DoltStore) initSchema(ctx context.Context, bootstrapHeal *schema.FreshB
 		// invariant (ReadOnly means "cannot write here") does not silently
 		// depend on that external guard alone.
 		ReadOnly: s.readOnly,
+	}
+	// gastownhall/beads#8974: `bd dolt pull`'s own open adopts a remote
+	// another clone already migrated. Without this it read the cached
+	// remote-tracking ref its pull had not refreshed yet, so a clone whose
+	// last fetch predated the migrator's push looked level with the remote
+	// and the open refused, before the pull that would have adopted the
+	// migration could run; and with that ref fetched by hand, a shared
+	// store still refused the fast-forward the pull asks for. Refresh fetches
+	// that ref first, along the pull's own route (fetchTransport), and
+	// ExplicitPull lets the shared gate execute the fast-forward on this one
+	// command. Both live on the adopter, and only an open marked
+	// RemoteSyncAdopt (a pull of the default remote with remote sync
+	// enabled) arms them, so no other open, and no dolt.local-only pull,
+	// changes. The fetch runs once per open even though the gate is retried
+	// below, and a retry sees the first attempt's outcome.
+	if s.cfg != nil && s.cfg.RemoteSyncOpen && s.cfg.RemoteSyncAdopt {
+		adopt.ExplicitPull = true
+		var refreshed bool
+		var refreshErr error
+		adopt.Refresh = func(ctx context.Context, _ schema.DBConn, remote string) error {
+			if !refreshed {
+				refreshed = true
+				refreshErr = s.fetchTransport(ctx, remote)
+			}
+			return refreshErr
+		}
 	}
 	// #5920: on a database served to OTHER workspaces' bd clients, migrating
 	// promotes the schema for all of them at once, so this open must not do it
@@ -3879,6 +3991,16 @@ func (s *DoltStore) initSchema(ctx context.Context, bootstrapHeal *schema.FreshB
 		return schema.CheckSharedStoreMigrateGate(ctx, db, s.remote, s.hasPersistedCLIRemote, adopt)
 	}
 	applied, err := initSchemaOnDBWithRetryAndGateBootstrapHeal(ctx, migDB, gate, bootstrapHeal, s.serverEndpoint)
+	// gastownhall/beads#8974: a pull whose pre-gate fetch failed can pass the
+	// gate on its last fetch (the first-mover arm of a bd-owned server) and
+	// be refused by the migration-consent check instead of adopting. This
+	// refusal is all the operator sees, so it says the fetch failed.
+	adopt.AnnotateConsentRefusal(err)
+	if fastForwarded && applied == 0 {
+		// The caller rebuilds the pool only for a migrating open; a
+		// fast-forward to migrated history is one (see fastForwarded).
+		applied = 1
+	}
 	return applied, err
 }
 
@@ -4994,13 +5116,13 @@ func (s *DoltStore) ensureMatchingCLIRemote(remote, expectedURL, expectedRef str
 		return fmt.Errorf("remote %q has an empty SQL URL", remote)
 	}
 	if cliDir == "" {
-		return fmt.Errorf("remote %q (%s) requires CLI routing but no CLI directory is configured", remote, expectedURL)
+		return fmt.Errorf("remote %q (%s) requires CLI routing but no CLI directory is configured", remote, doltremote.Redact(expectedURL))
 	}
 	if err := doltutil.EnsureCLIRemote(cliDir, remote, expectedURL, expectedRef); err != nil {
-		return fmt.Errorf("materialize CLI remote %q (%s) in %s: %w", remote, expectedURL, cliDir, err)
+		return fmt.Errorf("materialize CLI remote %q (%s) in %s: %w", remote, doltremote.Redact(expectedURL), cliDir, err)
 	}
 	if !s.hasMatchingCLIRemote(remote, expectedURL, expectedRef) {
-		return fmt.Errorf("materialized CLI remote %q in %s, but its URL or git data ref does not match SQL (%s on %s)", remote, cliDir, expectedURL, storage.EffectiveGitDataRef(expectedRef))
+		return fmt.Errorf("materialized CLI remote %q in %s, but its URL or git data ref does not match SQL (%s on %s)", remote, cliDir, doltremote.Redact(expectedURL), storage.EffectiveGitDataRef(expectedRef))
 	}
 	return nil
 }
@@ -5106,7 +5228,7 @@ func (s *DoltStore) prepareCLIRouteForGitProtocol(ctx context.Context, remote st
 			continue
 		}
 		if !doltutil.IsGitProtocolURL(r.URL) {
-			return false, fmt.Errorf("remote %q (%s) is persisted on disk but not yet visible to this sql-server (GH#2118 cold start); retry shortly, or restart the dolt sql-server if it persists", remote, remedy.PrintedValue(r.URL))
+			return false, fmt.Errorf("remote %q (%s) is persisted on disk but not yet visible to this sql-server (GH#2118 cold start); retry shortly, or restart the dolt sql-server if it persists", remote, remedy.PrintedValue(doltremote.Redact(r.URL)))
 		}
 		if r.Ref != "" {
 			// The proxied CLI refuses remote parameters, so a ref remote is
@@ -5120,10 +5242,10 @@ func (s *DoltStore) prepareCLIRouteForGitProtocol(ctx context.Context, remote st
 			// acts on: a $( ) or a backtick in a persisted URL is not live on
 			// the line a user copies the remedy from.
 			if s.localActiveDatabaseDir == "" || s.localActiveDatabaseDir != s.CLIDir() {
-				return false, fmt.Errorf("remote %s (%s on %s) is persisted on disk but not visible to this sql-server (GH#2118 cold start), and this bd does not own the server's data directory; re-add it on that server %s", remedy.EscapedValue(remote), remedy.EscapedValue(r.URL), remedy.EscapedValue(r.Ref), coldStartReaddRemedy(runtime.GOOS, remote, r.URL, r.Ref))
+				return false, fmt.Errorf("remote %s (%s on %s) is persisted on disk but not visible to this sql-server (GH#2118 cold start), and this bd does not own the server's data directory; re-add it on that server %s", remedy.EscapedValue(remote), remedy.EscapedValue(doltremote.Redact(r.URL)), remedy.EscapedValue(r.Ref), coldStartReaddRemedy(runtime.GOOS, remote, doltremote.Redact(r.URL), r.Ref))
 			}
 			if err := versioncontrolops.AddRemote(ctx, s.db, remote, r.URL, r.Ref); err != nil && !strings.Contains(strings.ToLower(err.Error()), "already exists") {
-				return false, fmt.Errorf("remote %q (%s on %s) is persisted on disk but not visible to this sql-server (GH#2118 cold start), and re-adding it over SQL failed: %w", remote, remedy.PrintedValue(r.URL), remedy.PrintedValue(r.Ref), err)
+				return false, fmt.Errorf("remote %q (%s on %s) is persisted on disk but not visible to this sql-server (GH#2118 cold start), and re-adding it over SQL failed: %w", remote, remedy.PrintedValue(doltremote.Redact(r.URL)), remedy.PrintedValue(r.Ref), doltremote.RedactError(err))
 			}
 		}
 		if err := s.ensureMatchingCLIRemote(remote, r.URL, r.Ref); err != nil {
@@ -5236,13 +5358,14 @@ func (s *DoltStore) credentialsForRemote(remote string) *remoteCredentials {
 // re-pushes that remote faithfully propagates the dangling reference.
 //
 // If CLIDir is empty or .dolt/noms does not exist, the check is skipped.
-// Six outcomes are possible when fsck exits non-zero (see classifyFSCKFailure):
-//   - non-empty output, could-not-open: skipped with a log warning.
-//   - non-empty output, other: ErrDanglingReference — push aborted.
+// When fsck exits non-zero, classifyFSCKFailure decides the outcome:
+//   - recognized finding in the output: ErrDanglingReference — push aborted.
+//   - could-not-open output: skipped with a log warning.
 //   - parent context canceled: cancellation error — push aborted.
 //   - parent context deadline exceeded: ErrFSCKTimeout (caller timeout) — push aborted.
 //   - fsck own timeout: ErrFSCKTimeout (raise BEADS_FSCK_TIMEOUT) — push aborted.
 //   - cancellation phrasing in output, no context error: cancellation error — push aborted.
+//   - anything else: ErrFSCKFailed naming dir — push aborted, no verdict on the store.
 func (s *DoltStore) prePushFSCK(ctx context.Context) error {
 	dir := s.CLIDir()
 	if dir == "" {
@@ -5258,7 +5381,7 @@ func (s *DoltStore) prePushFSCK(ctx context.Context) error {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		output := strings.TrimSpace(string(out))
-		if classified := classifyFSCKFailure(ctx.Err(), fsckCtx.Err(), output); classified != nil {
+		if classified := classifyFSCKFailure(ctx.Err(), fsckCtx.Err(), err, dir, output); classified != nil {
 			return classified
 		}
 		log.Printf("pre-push fsck could not run, skipping integrity check: %s", output)
@@ -5267,18 +5390,17 @@ func (s *DoltStore) prePushFSCK(ctx context.Context) error {
 	return nil
 }
 
-// classifyFSCKFailure maps a failed dolt fsck exit into one of six outcomes,
-// evaluated in priority order:
+// classifyFSCKFailure maps a failed dolt fsck exit (runErr is the execution
+// error, dir the database directory fsck ran in, output its trimmed combined
+// output) into one of these outcomes, evaluated in priority order:
 //
-//	(a) Non-empty output → route by content: could-not-open → nil (caller logs
-//	    and skips); cancellation phrasing (fsckOutputInterrupted) → fall
-//	    through to the context-state branches below, because an interrupted
-//	    fsck prints e.g. "context canceled" before dying and that text is not
-//	    an integrity finding; any other content → ErrDanglingReference abort.
-//	    Non-empty output means fsck actually ran and said something (--quiet
-//	    fsck is silent until it finds a problem), so content wins over context
-//	    state. This also closes the race where real corruption arrives at the
-//	    deadline instant and would otherwise be masked as a timeout.
+//	(0) Output carries a recognized integrity finding (fsckReportedFinding)
+//	    → ErrDanglingReference abort quoting the output. The finding wins over
+//	    everything below, so real corruption reported at the deadline instant
+//	    or alongside cancellation or open-failure text is never masked.
+//
+//	(a) Could-not-open output (fsckCouldNotOpen) → nil; the caller logs and
+//	    skips the check.
 //
 //	(b) Parent context canceled (Ctrl-C, caller abort) → plain cancellation
 //	    error wrapping context.Canceled; neither ErrDanglingReference nor
@@ -5299,25 +5421,30 @@ func (s *DoltStore) prePushFSCK(ctx context.Context) error {
 //	    carries the reason. Plain cancellation error wrapping context.Canceled;
 //	    the store is not implicated.
 //
-//	(f) Generic non-zero exit, empty output → ErrDanglingReference abort.
+//	(f) Anything else → ErrFSCKFailed abort with runErr and the output (or
+//	    "(no output)"). Output without a finding is not evidence of corruption:
+//	    dolt prints config warnings and errors before fsck runs, and a process
+//	    that failed to start or was killed prints nothing. Neither is the
+//	    absence of a finding evidence of health (fsck's unexpected-error path
+//	    exits without a report), so the push is still refused, and the message
+//	    names dir for a manual fsck and warns against bypassing the check if
+//	    that keeps failing without a report.
 //
 // Returning nil for the could-not-open case (branch a) distinguishes "fsck
 // couldn't run at all" from "fsck ran and found a problem". Wrapping an
 // open-failure as ErrDanglingReference misleads users (dolthub/dolt#10915);
-// so does wrapping an interrupt's "context canceled" noise as corruption
-// (same genus, observed when a background push's process group was killed).
-func classifyFSCKFailure(parentErr, fsckErr error, output string) error {
-	// (a) Non-empty output: fsck actually reported something; route by content.
-	if output != "" {
-		if fsckCouldNotOpen(output) {
-			return nil
-		}
-		if !fsckOutputInterrupted(output) {
-			return fmt.Errorf("%w: aborting push to prevent propagating corrupt chunks: %s",
-				ErrDanglingReference, output)
-		}
-		// Cancellation phrasing: not an integrity finding — classify by
-		// context state below.
+// so does wrapping an interrupt's "context canceled" noise (bd-f2b15), a
+// startup warning or a silent failure as corruption (GH#4258).
+func classifyFSCKFailure(parentErr, fsckErr, runErr error, dir, output string) error {
+	// (0) A recognized integrity finding refuses the push whatever else
+	// happened.
+	if fsckReportedFinding(output) {
+		return fmt.Errorf("%w: aborting push to prevent propagating corrupt chunks: %s",
+			ErrDanglingReference, output)
+	}
+	// (a) fsck could not open the database: nil, the caller logs and skips.
+	if fsckCouldNotOpen(output) {
+		return nil
 	}
 	// (b) Parent context canceled — user interrupt or caller abort.
 	if errors.Is(parentErr, context.Canceled) {
@@ -5346,9 +5473,41 @@ func classifyFSCKFailure(parentErr, fsckErr error, output string) error {
 		return fmt.Errorf("pre-push integrity check interrupted: %w: %s",
 			context.Canceled, output)
 	}
-	// (f) Generic failure with no output and no recognized context error.
-	return fmt.Errorf("%w: aborting push to prevent propagating corrupt chunks",
-		ErrDanglingReference)
+	// (f) The check failed without reporting a finding.
+	reason := "dolt fsck failed"
+	if runErr != nil {
+		reason = runErr.Error()
+	}
+	if output == "" {
+		output = "(no output)"
+	}
+	return fmt.Errorf("%w: %s; the push was aborted because the integrity check did not complete "+
+		"successfully (the store is not necessarily corrupt); to see the full report, run "+
+		"`dolt fsck` in the database directory %s; if it keeps failing there without a report, "+
+		"do not bypass the check with a direct `dolt push`: see "+
+		"https://beads.gascity.com/recovery/sync-failures#push-refused-by-the-pre-push-integrity-check; "+
+		"fsck output: %s",
+		ErrFSCKFailed, reason, remedy.PrintedValue(dir), output)
+}
+
+// fsckReportedFinding reports whether dolt fsck output carries an integrity
+// finding: one of the report headers FsckReport.Print emits for corrupt chunks
+// or commit errors, or the corrupted chunk journal warning fsck prints when it
+// cannot load the journal (cmd/dolt/commands/fsck.go). The headers are wrapped
+// in ANSI color, so they are matched as substrings. Generic "corrupt" or
+// "dangling" wording is not matched: it occurs in warnings and paths, and a
+// commit-errors-only report contains neither.
+func fsckReportedFinding(output string) bool {
+	for _, marker := range []string{
+		"============ Corrupt Chunks ============",
+		"============ Commit Errors ============",
+		"WARNING: Chunk journal is corrupted",
+	} {
+		if strings.Contains(output, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // fsckCouldNotOpen reports whether dolt fsck output indicates the check
@@ -5416,7 +5575,8 @@ func (s *DoltStore) doltCLIPush(ctx context.Context, remote string, force bool, 
 
 // cliTransferError wraps a failed CLI transfer, distinguishing a transfer that
 // hit the bounded timeout (actionable: raise BEADS_CLI_TRANSFER_TIMEOUT, or
-// check what holds the database directory busy) from an ordinary failure.
+// check what holds the database directory busy) from an ordinary failure. The
+// result is marked as a transfer failure (remoteTransferError).
 //
 // URL credentials are redacted from the operation, the remote and dolt's
 // output before formatting: a rejection echoes the stored remote, token and
@@ -5428,10 +5588,10 @@ func cliTransferError(op, remote string, transferCtx context.Context, out []byte
 	remote = doltremote.Redact(remote)
 	detail := doltremote.RedactText(strings.TrimSpace(string(out)))
 	if errors.Is(transferCtx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("%s to %q timed out after %s (override with %s=<duration>; large transfers to cloud remotes can run long, and a busy dolt sql-server serving the database directory can stall CLI transfers): %s: %w",
-			op, remote, cliExecTimeoutDuration(), cliExecTimeoutEnv, detail, err)
+		return remoteTransferFailure(fmt.Errorf("%s to %q timed out after %s (override with %s=<duration>; large transfers to cloud remotes can run long, and a busy dolt sql-server serving the database directory can stall CLI transfers): %s: %w",
+			op, remote, cliExecTimeoutDuration(), cliExecTimeoutEnv, detail, err))
 	}
-	return fmt.Errorf("%s failed: %s: %w", op, detail, err)
+	return remoteTransferFailure(fmt.Errorf("%s failed: %s: %w", op, detail, err))
 }
 
 // doltCLIFetchBranch shells out to `dolt fetch <remote> <s.branch>` from the
@@ -5605,6 +5765,13 @@ func (s *DoltStore) pushToRemote(ctx context.Context, remote string, force bool)
 	)
 	defer func() { endSpan(span, retErr) }()
 	creds := s.credentialsForRemote(remote)
+	// sent is what the route passes with --user, for the server-environment
+	// note on a failed transfer: the CLI routes pass creds' user, the SQL
+	// route only the default remote's user.
+	var sent *remoteCredentials
+	// env is bd's environment before withRemoteOperationEnv sets anything.
+	env := os.Environ()
+	defer func() { retErr = s.withServerEnvNote(ctx, "DOLT_PUSH", remote, sent, env, retErr) }()
 	// Git-protocol remotes: use CLI to avoid MySQL connection timeout during transfer.
 	// Must check before remoteUser — Hosted Dolt SSH remotes have remoteUser set
 	// but still need CLI to avoid SQL connection timeout.
@@ -5614,43 +5781,43 @@ func (s *DoltStore) pushToRemote(ctx context.Context, remote string, force bool)
 		return err
 	} else if useCLI {
 		logRouteDecision("push", remote, true)
+		sent = creds
 		return s.doltCLIPush(ctx, remote, force, creds)
 	}
 	// Credential CLI routing: when credentials are set and server is external,
-	// route through CLI subprocess so credentials reach the dolt process via
-	// cmd.Env (applyToCmd). The SQL path's withEnvCredentials sets process-wide
-	// env vars that an external server cannot see.
+	// route through CLI subprocess, which passes the user with --user and the
+	// password via cmd.Env (applyToCmd). In server mode the CLI hands the
+	// transfer to the server serving its directory, which reads
+	// DOLT_REMOTE_PASSWORD from its own environment (serverEnvNote).
 	if useCLI, err := s.prepareCLIRouteForCredentials(ctx, remote, creds); err != nil {
 		return err
 	} else if useCLI {
 		logRouteDecision("push", remote, true)
+		sent = creds
 		return s.doltCLIPush(ctx, remote, force, creds)
 	}
 	// Cloud auth CLI routing: when cloud storage env vars (AZURE_*, AWS_*,
-	// etc.) are set and we're in server mode, route through CLI so the dolt
-	// subprocess inherits the current env. The SQL server may not have these
-	// vars if it was started in a different context (GH#6).
+	// etc.) are set and we're in server mode, route through CLI. This does not
+	// give the server those vars: the CLI hands the transfer to the server
+	// serving its directory, which reads its own environment (GH#6,
+	// serverEnvNote).
 	if useCLI, err := s.prepareCLIRouteForCloudAuth(ctx, remote); err != nil {
 		return err
 	} else if useCLI {
 		logRouteDecision("push", remote, true)
+		sent = creds
 		return s.doltCLIPush(ctx, remote, force, creds)
 	}
 	if useCLI, err := s.shouldUseCLIForLocalRemoteWithError(ctx, remote); err != nil {
 		return err
 	} else if useCLI {
 		logRouteDecision("push", remote, true)
+		sent = creds
 		return s.doltCLIPush(ctx, remote, force, creds)
 	}
 	logRouteDecision("push", remote, false)
-	defer func() {
-		if retErr != nil {
-			if note := s.serverEnvCredentialsNote(ctx, remote, creds); note != "" {
-				retErr = fmt.Errorf("%w%s", retErr, note)
-			}
-		}
-	}()
 	if s.remoteUser != "" && remote == s.remote {
+		sent = creds
 		return withRemoteOperationEnv(creds, s.isS3Remote(ctx, remote), func() error {
 			if force {
 				if err := s.execWithLongTimeoutNoTx(ctx, "CALL DOLT_PUSH('--force', '--user', ?, ?, ?)", s.remoteUser, remote, s.branch); err != nil {
@@ -5989,8 +6156,16 @@ func (s *DoltStore) pullTransport(ctx context.Context, remote string) error {
 // <stored remote URL> into b", credentials included, and `bd dolt push`
 // publishes that commit (bd-e2q8zs). Every route fetches and then merges
 // <remote>/<branch>, whose message names only the ref, as embedded mode does.
-func (s *DoltStore) pullTransportReporting(ctx context.Context, remote string) (pullReport, error) {
+//
+// The fetch is the transfer that runs in the Dolt server's process, so a
+// failed one gets the DOLT_FETCH server-environment note (withServerEnvNote);
+// the merge is local, and its failure gets none.
+func (s *DoltStore) pullTransportReporting(ctx context.Context, remote string) (_ pullReport, retErr error) {
 	creds := s.credentialsForRemote(remote)
+	// sent is what the route passes with --user (see pushToRemote).
+	var sent *remoteCredentials
+	env := os.Environ()
+	defer func() { retErr = s.withServerEnvNote(ctx, "DOLT_FETCH", remote, sent, env, retErr) }()
 	// Git-protocol remotes: use CLI to avoid MySQL connection timeout during transfer.
 	// Must check before remoteUser — Hosted Dolt SSH remotes have remoteUser set
 	// but still need CLI to avoid SQL connection timeout.
@@ -5999,6 +6174,7 @@ func (s *DoltStore) pullTransportReporting(ctx context.Context, remote string) (
 		return pullReport{}, err
 	} else if useCLI {
 		logRouteDecision("pull", remote, true)
+		sent = creds
 		// The CLI route's merge leaves any conflicts in the working set; run the
 		// auto-resolver so git-protocol remotes get the same audit-only
 		// dependency / metadata repair as the SQL route (#4259).
@@ -6010,6 +6186,7 @@ func (s *DoltStore) pullTransportReporting(ctx context.Context, remote string) (
 		return pullReport{}, err
 	} else if useCLI {
 		logRouteDecision("pull", remote, true)
+		sent = creds
 		return pullReport{}, s.finishCLIPull(ctx, s.doltCLIPull(ctx, remote, creds))
 	}
 	// Cloud auth CLI routing (GH#6), including post-pull auto-resolution.
@@ -6017,6 +6194,7 @@ func (s *DoltStore) pullTransportReporting(ctx context.Context, remote string) (
 		return pullReport{}, err
 	} else if useCLI {
 		logRouteDecision("pull", remote, true)
+		sent = creds
 		return pullReport{}, s.finishCLIPull(ctx, s.doltCLIPull(ctx, remote, creds))
 	}
 	// Local file:// pulls intentionally stay on the SQL path. The matching CLI
@@ -6025,6 +6203,7 @@ func (s *DoltStore) pullTransportReporting(ctx context.Context, remote string) (
 	logRouteDecision("pull", remote, false)
 	var report pullReport
 	if s.remoteUser != "" && remote == s.remote {
+		sent = creds
 		err := withRemoteOperationEnv(creds, s.isS3Remote(ctx, remote), func() error {
 			var err error
 			report, err = s.pullWithAutoResolveReporting(ctx, remote, s.remoteUser)
@@ -6044,6 +6223,50 @@ func (s *DoltStore) pullTransportReporting(ctx context.Context, remote string) (
 		return nil
 	})
 	return report, err
+}
+
+// fetchTransport fetches remote's s.branch into the tracking ref
+// <remote>/<s.branch> along the route pullTransportReporting takes for the
+// same remote — the git-protocol, credential and cloud-auth CLI routes, then
+// the SQL route, with --user for Hosted Dolt — and merges nothing. It is the
+// fetch half of the pull, run by `bd dolt pull`'s own open before the migrate
+// gate routes (gastownhall/beads#8974). A refresh that reached the remote any
+// other way could fail where the pull would succeed, leaving the gate to
+// decide from a stale ref, or present credentials the pull would not.
+// Errors are redacted, as the pull's are: DOLT_FETCH's errors quote the
+// stored remote URL, credentials included.
+func (s *DoltStore) fetchTransport(ctx context.Context, remote string) error {
+	creds := s.credentialsForRemote(remote)
+	for _, route := range []func() (bool, error){
+		func() (bool, error) { return s.prepareCLIRouteForGitProtocol(ctx, remote) },
+		func() (bool, error) { return s.prepareCLIRouteForCredentials(ctx, remote, creds) },
+		func() (bool, error) { return s.prepareCLIRouteForCloudAuth(ctx, remote) },
+	} {
+		useCLI, err := route()
+		if err != nil {
+			return err
+		}
+		if useCLI {
+			return s.doltCLIFetchBranch(ctx, "dolt fetch", remote, creds)
+		}
+	}
+	user := ""
+	var envCreds *remoteCredentials
+	if s.remoteUser != "" && remote == s.remote {
+		user, envCreds = s.remoteUser, creds
+	}
+	db, err := s.openLongTimeoutConn()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return withRemoteOperationEnv(envCreds, s.isS3Remote(ctx, remote), func() error {
+		query, args := sqlFetchCall(user, remote, s.branch)
+		if err := schema.DrainCall(ctx, db, query, args...); err != nil {
+			return fmt.Errorf("fetch from %s/%s: %w", remote, s.branch, doltremote.RedactError(err))
+		}
+		return nil
+	})
 }
 
 // openLongTimeoutConn opens a dedicated single-connection *sql.DB to this store's
@@ -6125,7 +6348,7 @@ func sqlFetchCall(user, remote, branch string) (string, []any) {
 func (s *DoltStore) fetchAndMergeTrackingRefInTx(ctx context.Context, tx *sql.Tx, remote, user string) (report pullReport, mergeErr, fetchErr error) {
 	query, args := sqlFetchCall(user, remote, s.branch)
 	if err := schema.DrainCall(ctx, tx, query, args...); err != nil {
-		return pullReport{}, nil, fmt.Errorf("fetch from %s/%s: %w", remote, s.branch, err)
+		return pullReport{}, nil, fmt.Errorf("fetch from %s/%s: %w", remote, s.branch, remoteTransferFailure(err))
 	}
 	trackingRef := remote + "/" + s.branch
 	// DOLT_MERGE's row is the engine's only in-band account of what the pull
@@ -6308,16 +6531,25 @@ func (s *DoltStore) recomputeBlockedAfterPullUnchecked(ctx context.Context, from
 // operator resolved by hand — leaves is_blocked stale until this full pass runs.
 // Idempotent: a consistent database corrects nothing.
 func (s *DoltStore) RecomputeAllBlocked(ctx context.Context) (int, error) {
-	var changed int
-	err := s.withCircuitWrite(ctx, func(ctx context.Context) error {
-		var err error
-		changed, err = s.recomputeAllBlocked(ctx)
-		return err
-	})
-	return changed, err
+	counts, err := s.RecomputeAllBlockedCounts(ctx)
+	return counts.Corrected, err
 }
 
-func (s *DoltStore) recomputeAllBlocked(ctx context.Context) (int, error) {
+// RecomputeAllBlockedCounts is RecomputeAllBlocked with the count of rows the
+// repair left as found beside the count it corrected
+// (storage.BlockedRecomputeCounter): open rows that depend on a wisp this
+// database has no row for and have no blocker it can see.
+func (s *DoltStore) RecomputeAllBlockedCounts(ctx context.Context) (storage.BlockedRecomputeCounts, error) {
+	var counts storage.BlockedRecomputeCounts
+	err := s.withCircuitWrite(ctx, func(ctx context.Context) error {
+		var err error
+		counts, err = s.recomputeAllBlocked(ctx)
+		return err
+	})
+	return counts, err
+}
+
+func (s *DoltStore) recomputeAllBlocked(ctx context.Context) (storage.BlockedRecomputeCounts, error) {
 	// The full pass runs unbatched whole-table semi-join UPDATEs, looped until
 	// the fixpoint converges; on a loaded shared server a single one can
 	// outlive the pool's per-I/O deadline (default 10s, see buildServerDSN),
@@ -6326,7 +6558,7 @@ func (s *DoltStore) recomputeAllBlocked(ctx context.Context) (int, error) {
 	// long-timeout connection like the other known-long maintenance ops.
 	db, err := s.openLongTimeoutConn()
 	if err != nil {
-		return 0, err
+		return storage.BlockedRecomputeCounts{}, err
 	}
 	defer db.Close()
 	// Pin a single physical connection for the whole operation (same
@@ -6340,11 +6572,11 @@ func (s *DoltStore) recomputeAllBlocked(ctx context.Context) (int, error) {
 	db.SetMaxIdleConns(0)
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("acquire long-timeout connection: %w", err)
+		return storage.BlockedRecomputeCounts{}, fmt.Errorf("acquire long-timeout connection: %w", err)
 	}
 	defer conn.Close()
 	if err := s.pinStoreBranch(ctx, conn); err != nil {
-		return 0, err
+		return storage.BlockedRecomputeCounts{}, err
 	}
 	return s.recomputeAllBlockedWithDB(ctx, conn)
 }
@@ -6360,32 +6592,32 @@ type txBeginner interface {
 	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
 }
 
-func (s *DoltStore) recomputeAllBlockedWithDB(ctx context.Context, db txBeginner) (int, error) {
+func (s *DoltStore) recomputeAllBlockedWithDB(ctx context.Context, db txBeginner) (storage.BlockedRecomputeCounts, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, fmt.Errorf("begin is_blocked recompute: %w", err)
+		return storage.BlockedRecomputeCounts{}, fmt.Errorf("begin is_blocked recompute: %w", err)
 	}
 	// One shared body across every mode (guard a dirty graph, then recompute):
 	// the guard refuses to derive and commit is_blocked from uncommitted
 	// issue/dependency edits, and it runs inside THIS tx so it sees exactly the
 	// working set the recompute reads (bd-6dnrw.37).
-	changed, err := versioncontrolops.GuardedRecomputeAllBlockedInTx(ctx, tx)
+	counts, err := versioncontrolops.GuardedRecomputeAllBlockedInTx(ctx, tx)
 	if err != nil {
 		_ = tx.Rollback()
-		return 0, err
+		return storage.BlockedRecomputeCounts{}, err
 	}
 	if err := s.commitSQLTx(ctx, "commit is_blocked recompute", tx); err != nil {
-		return 0, err
+		return storage.BlockedRecomputeCounts{}, err
 	}
-	if changed > 0 {
+	if counts.Corrected > 0 {
 		// Stage only issues — the synced table is_blocked lives on (wisps are
 		// dolt_ignore'd) — so an unrelated dirty working set is not swept in.
 		if err := s.doltAddAndCommit(ctx, blockedRecomputeStagedTableList(),
 			versioncontrolops.BlockedRecomputeCommitMsg); err != nil {
-			return int(changed), err
+			return counts, err
 		}
 	}
-	return int(changed), nil
+	return counts, nil
 }
 
 // blockedRecomputeStagedTableList is versioncontrolops.BlockedRecomputeStagedTables
@@ -6699,16 +6931,22 @@ func (s *DoltStore) MergeWithStrategy(ctx context.Context, branch, strategy stri
 	// configured with a single connection (setupTestStore's MaxOpenConns: 1
 	// mirrors constrained production configs), and recomputeBlockedAfterPull
 	// acquires its own connection — held past this point, conn would starve
-	// it of the only one available.
-	closeErr := conn.Close()
+	// it of the only one available. The conflict-tolerance flags the merge
+	// set are session state: clear them first so the pool never hands a
+	// later, unrelated write a session that silently commits conflicts
+	// (bd-sesknw), and discard the session if the reset fails — the
+	// discipline ResolveConflictRows follows. A failed reset is recorded,
+	// never returned: the discarded session cannot leak the flags, and by
+	// now the merge has concluded or failed on its own, so failing a
+	// concluded merge would only skip the is_blocked recompute below.
+	if resetErr := releaseMergeConn(ctx, conn); resetErr != nil {
+		span.RecordError(resetErr)
+	}
 	if len(conflicts) > 0 {
 		span.SetAttributes(attribute.Int("dolt.conflicts", len(conflicts)))
 	}
 	if err != nil {
 		return conflicts, err
-	}
-	if closeErr != nil {
-		return conflicts, fmt.Errorf("release merge connection: %w", closeErr)
 	}
 	if !s.readOnly {
 		if rerr := s.recomputeBlockedAfterPull(ctx, preHead); rerr != nil {
@@ -6716,6 +6954,37 @@ func (s *DoltStore) MergeWithStrategy(ctx context.Context, branch, strategy stri
 		}
 	}
 	return conflicts, nil
+}
+
+// mergeSessionResetTimeout bounds the flag reset releaseConflictTolerantConn
+// runs on a context detached from its caller's cancellation.
+const mergeSessionResetTimeout = 5 * time.Second
+
+// releaseMergeConn is how MergeWithStrategy releases its pinned connection:
+// releaseConflictTolerantConn outside tests, which swap it to fail the reset
+// after a merge has concluded.
+var releaseMergeConn = releaseConflictTolerantConn
+
+// releaseConflictTolerantConn returns a pinned connection whose session may
+// carry @@dolt_allow_commit_conflicts / @@dolt_force_transaction_commit to the
+// pool with both flags cleared — on success, on failure, and after a partial
+// flag setup alike. The reset runs on a short context detached from ctx's
+// cancellation, so a caller canceled after its merge still hands back a
+// cleared session. When the reset fails anyway (a dead session, the timeout)
+// the physical connection is discarded instead of being returned with the
+// flags possibly still set, and the reset's own error is returned. conn is
+// closed either way.
+func releaseConflictTolerantConn(ctx context.Context, conn *sql.Conn) error {
+	resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mergeSessionResetTimeout)
+	defer cancel()
+	if _, err := conn.ExecContext(resetCtx,
+		"SET @@dolt_allow_commit_conflicts = 0, @@dolt_force_transaction_commit = 0"); err != nil {
+		// ErrBadConn makes database/sql drop the physical connection and
+		// close conn; a Close after it would only report sql.ErrConnDone.
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		return fmt.Errorf("reset merge session flags (session discarded): %w", err)
+	}
+	return conn.Close()
 }
 
 // RecomputeBlockedAfterMerge recomputes the denormalized is_blocked column

@@ -258,6 +258,9 @@ bd init
 
 # Server mode (multi-writer, e.g. orchestrator)
 bd init --server        # Initialize with server mode
+
+# Shared server mode (one Dolt server for every project on this machine)
+bd init --prefix myproject --shared-server
 ```
 
 ### Migrate from SQLite (Legacy)
@@ -278,6 +281,11 @@ flowchart LR
         bd2["bd (agent 1)"] --> srv["dolt sql-server"]
         bd3["bd (agent 2)"] --> srv
         srv --> d2[(".beads/dolt/<br/>concurrent writers")]
+    end
+    subgraph shared["Shared server mode — bd init --shared-server"]
+        bd4["bd (project A)"] --> ssrv["one dolt sql-server<br/>for the machine (port 3308)"]
+        bd5["bd (project B)"] --> ssrv
+        ssrv --> d3[("~/.beads/shared-server/dolt/<br/>one database per project,<br/>plus beads_global")]
     end
 ```
 
@@ -374,6 +382,220 @@ Switch to server mode when you need:
 - Multiple agents writing simultaneously
 - Orchestrator multi-rig setups
 - Federation with remote peers
+
+### Shared Server Mode
+
+On machines with multiple beads projects, each project normally starts its own Dolt server.
+Shared server mode runs a single Dolt server at `~/.beads/shared-server/` that serves all projects:
+
+```bash
+# Enable for this project (config.yaml key)
+bd config set dolt.shared-server true
+
+# Or enable machine-wide via environment variable
+export BEADS_DOLT_SHARED_SERVER=1
+
+# Or enable during init
+bd init --prefix myproject --shared-server
+```
+
+**Benefits:**
+- No port conflicts between projects (single server on port 3308, avoids orchestrator on 3307)
+- Reduced resource usage (one process instead of many)
+- Automatic database isolation (each project uses its own database name)
+
+**How it works:**
+- Server state files (PID, port, lock, log) live in `~/.beads/shared-server/`
+- Dolt data directory: `~/.beads/shared-server/dolt/`
+- Each project's database is stored as a subdirectory (e.g., `~/.beads/shared-server/dolt/myproject/`)
+- The file lock mechanism ensures safe concurrent access from multiple projects
+- Default port is 3308 (not 3307) to avoid conflict with the orchestrator. Override with `BEADS_DOLT_SERVER_PORT` or `dolt.port` in config.yaml
+
+**Important:** Each project on a shared server **must have a unique prefix** (database name).
+Two projects with the same prefix share the same database — if this happens accidentally,
+the project identity check will detect the mismatch and refuse to connect, preventing
+silent data corruption. Always use distinct prefixes when running `bd init --shared-server`.
+
+```bash
+# Check shared server status from any project
+bd dolt status
+
+# Show full configuration including shared mode
+bd dolt show
+```
+
+**The global database.** `bd init --shared-server` (or init on a machine with
+shared mode on) also creates `beads_global` on the shared server and records it
+in `.beads/metadata.json` as the workspace's global database. It holds issues
+that belong to no single project, with the `global` prefix. Pass the root flag
+`--global` to any command to read or write `beads_global` instead of the
+project's database:
+
+```bash
+bd create "Upgrade the laptop toolchain" --global
+bd list --global
+```
+
+Every project on the shared server reads `beads_global`, so no command drops
+it.
+
+#### Removing a project from the shared server
+
+A project's database lives on the shared server, under
+`~/.beads/shared-server/dolt/`, not in the project. Deleting the project's
+`.beads` directory (or the whole checkout) does **not** drop its database: the
+server keeps serving it, and its name stays taken.
+
+Note the project's database name before you delete its `.beads` directory:
+it is `dolt_database` in `.beads/metadata.json`. `bd sql 'SHOW DATABASES'`
+lists every database the server holds.
+
+#### Durability and Dolt history
+
+Saving a write and recording it in Dolt history are separate steps:
+
+- **SQL commit (saved).** When a `bd` write succeeds, its SQL transaction has
+  committed and Dolt has synced it to the shared server's local data
+  directory through its chunk journal. With supported journal-backed Dolt and
+  the journal left at its default (enabled), the write survives the server
+  being killed (SIGKILL, out-of-memory, an ungraceful logout) and is there
+  after the next start. Surviving power loss also depends on the filesystem
+  and device honoring sync. A write still in an open transaction when the
+  server dies is lost, as in any database.
+- **Dolt commit (history).** A Dolt commit records saved changes in version
+  history: what `bd history` shows and what `bd dolt push` sends. With
+  `dolt.auto-commit` set to `batch` or `off`, saved changes wait in the working
+  set (`bd doctor` reports them under "Dolt Status") until you record them
+  yourself:
+
+  ```bash
+  bd dolt commit -m "record pending changes"
+  ```
+
+  A graceful `bd dolt stop` also records them, best-effort. A crash does not
+  discard them: they are still pending after the restart.
+
+A local commit of either kind is not a backup. To keep a copy off the
+machine, push history to a remote, or point `bd backup` at a separate or
+off-machine destination: run `bd backup init <path-or-url>` once, then
+`bd backup sync`. Only `bd backup sync` writes to that destination, so run it
+again to bring the copy up to date.
+
+bd does not turn on Dolt's `behavior.dolt_transaction_commit`, and saving
+writes does not need it. It would turn every SQL transaction into its own Dolt
+commit: history grows faster, Dolt's generic transaction commits take the
+place of bd's per-command messages and authors, and `batch` and `off` modes
+stop batching.
+
+**Server config file.** For a server bd launches with its default
+configuration, bd writes the shared server's config to
+`~/.beads/shared-server/dolt-server-config.yaml` and passes it with
+`--config`. bd rewrites it on every start, so edits to it do not last. When bd
+cannot read the version of the `dolt` it found (`dolt version` fails, times
+out or prints no version), it still launches from that config, leaves out
+the `archive_level` setting, which an older Dolt would refuse, and prints an
+`Info:` line that says so. Earlier bd versions launched such a server with
+command-line flags, and Dolt then wrote a template to
+`~/.beads/shared-server/dolt/config.yaml` that records those flag values and
+leaves its other settings commented out. The bd-launched server does not read
+that template, so its server settings have no effect. bd itself still reads
+the template's `listener.port` when it resolves the shared server's port:
+after `BEADS_DOLT_SERVER_PORT` and bd's port file, ahead of `dolt.port` in
+config.yaml. Servers you configure and run yourself
+(external or proxied) use whatever config you give them.
+
+**SQL file access.** The generated config sets Dolt's `secure_file_priv` to a
+directory of the server's own outside the workspace:
+`~/.beads/secure-file-priv/<id>/files`, where `<id>` is derived from the
+server's state directory (`.beads`, or `~/.beads/shared-server` for the
+shared server); `bd sql 'SELECT @@secure_file_priv'` prints it. Dolt checks
+the server's SQL file statements (`LOAD_FILE`, `LOAD DATA INFILE`,
+`SELECT ... INTO OUTFILE`) against that setting. bd creates the directory that
+holds `files` at every start, readable and writable by you alone, and refuses
+to start the server, saying what to fix, when that directory or anything in
+it is a symlink or is not yours, when other users can write it, or when any
+directory above `~/.beads` (or the directory a symlinked `~/.beads` points
+to) can be written by users other than you and root without the sticky bit.
+A directory group-writable through your own primary group, with no other
+member, counts as yours (a umask of 002 with per-user groups); for any other
+group-writable directory bd says to run `chmod g-w` on it. bd creates
+`~/.beads` and its own directories 0700 whatever your umask, and removes group
+write from them when it finds it, with a one-time note. With no usable home
+directory (`HOME` unset or relative, or a read-only home), bd keeps these
+directories under `bd-<uid>` in `$XDG_RUNTIME_DIR` (when it is a private
+directory of yours), else in an absolute `$TMPDIR`, else in `/tmp`; it must be
+a 0700 directory of your own. bd does not
+create `files` itself, and while it does not exist the server refuses those
+statements (`LOAD_FILE` returns `NULL`). The reason is who can reach the
+server: it runs as you with a passwordless `root` on a loopback port, and
+Dolt's default, an empty `secure_file_priv`, would let any local process that
+can open that port read and write your files through SQL. bd never uses those
+statements. To use them yourself, create `files` and keep the files in it.
+
+A server an older bd started keeps running without the setting until it
+restarts. When bd connects to a server it manages that reports an empty
+`secure_file_priv`, it prints a warning once per command with the restart to
+run, and `bd doctor --server` reports it under SQL File Access.
+
+The setting has limits, measured on Dolt 2.6.0:
+
+- It governs those SQL file statements and nothing else. Dolt's procedures
+  that take a `file://` URL are outside it: `dolt_backup` (`sync`, `sync-url`
+  and `restore`), `dolt_push` to a `file://` remote and `dolt_clone` from one
+  all work on a confined server. They read and write Dolt's own storage
+  format, not files of the caller's choosing, but a process that can open the
+  port can still copy a database into any directory the server can write, and
+  can read any Dolt database the server can read.
+- It names a path, and the server follows a symlink there. bd checks the
+  directory at every start; treat the setting as reducing what SQL on the
+  port can reach, not as a boundary between local users: keep the port away
+  from processes you do not trust.
+
+The proxied server is confined too, to a directory of its own outside the
+workspace: `~/.beads/secure-file-priv/<id>/files`, where `<id>` is derived
+from the proxied root's path (`bd sql 'SELECT @@secure_file_priv'` prints it).
+The checks are the server-mode ones (above). As in server mode, bd does not
+create `files` itself.
+
+bd launches the proxied server from a private copy of its config,
+`proxy-child.launch-config.yaml` in the proxied root, and sets
+`secure_file_priv` in that copy to the private directory, whatever the config
+sets (the config `bd init --proxied-server` generates sets none); your config
+file itself is not changed. To launch with a `secure_file_priv` of the
+config's own instead, set `BEADS_DOLT_SECURE_FILE_PRIV=keep` in your shell
+environment (a `.beads/.env` cannot set it). bd then refuses a config inside
+the workspace or a git work tree (name one elsewhere with
+`BEADS_PROXIED_SERVER_CONFIG`), and a value that is not an absolute path, or
+that resolves (through symlinks) to `/`, to your home directory, a directory
+that holds it or anything inside it other than `~/.beads`, or to a place
+inside the workspace or any git work tree; it warns about one other users can
+write;
+`bd doctor --server` reports a wide value for a server-mode server too. A proxied
+server that is already running keeps the settings it started with until it
+restarts: `bd dolt stop` stops it, and the next `bd` command starts it again.
+
+bd refuses to open the workspace, and says why, when it cannot set the value
+in the copy:
+
+- the config's placeholders, once Dolt expands them, set `secure_file_priv`
+  under two spellings;
+- the edit would need to change YAML that bd does not edit, such as a
+  `system_variables` that is a YAML alias, or an anchored flow mapping
+  (`system_variables: &vars {...}`).
+
+Edit the config so bd can add the setting (or remove the construct). One
+thing to know before editing an old config: a config with no
+`# beads-chosen-listener-port:` line was generated before bd recorded the port
+it chose, and any edit to such a file pins its listener port, so bd no longer
+moves the server to a free port when that one is taken. Deleting the file
+instead has bd generate a new one, with a new port, at the next start.
+
+The directory that holds the proxied root (`.beads` for the default root)
+follows the same rule as the directories above `~/.beads`: when you own it
+and it is group-writable (a clone made under a umask of 002), bd removes group
+write from it, with a note; one any user can write without the sticky bit is
+refused, saying what to run, and one with the sticky bit (as `/tmp` has) is
+warned about.
 
 ## Maintenance — `bd prune` and `bd purge`
 
@@ -562,6 +784,7 @@ database backup.
 - Data locations differ between modes: `.beads/embeddeddolt/` (embedded) vs `.beads/dolt/` (server)
 - The backup directory is a full Dolt backup, not an `issues.jsonl` export — it can be on a local drive, NAS, or DoltHub
 - You can also migrate via Dolt remotes (`bd dolt push` / `bd dolt pull`) if both projects share a remote
+- In server mode `bd backup sync` runs in the Dolt server's process, so a cloud destination (`s3://`, `gs://`, `az://`, ...) uses the credentials in the server's environment, not your shell's. Set them where the server starts and restart it (for a bd-managed server, `bd dolt stop`, then `bd dolt start` from the shell that has them); see [Auth works in the shell but sync fails in server mode](/multi-agent/bucket-federation#auth-works-in-the-shell-but-sync-fails-in-server-mode)
 
 The sections below are the canonical backend migration reference.
 
@@ -611,10 +834,13 @@ remotes are the source of truth for `bd dolt remote list`, `bd dolt push`, and
 `bd dolt pull`.
 
 For git-protocol remotes, credentialed external-server remotes, and cloud
-remotes whose credentials are only present in the current shell, `bd dolt push`
-and `bd dolt pull` automatically materialize a matching local CLI remote before
+remotes whose credential variables are set in your shell, `bd dolt push` and
+`bd dolt pull` automatically materialize a matching local CLI remote before
 using the `dolt` CLI transport. The CLI remote is a local transport mirror, not
-a separate configuration source.
+a separate configuration source. In server mode the `dolt` CLI still hands the
+transfer to the Dolt server, which reads credentials from its own environment,
+not your shell's; see
+[Auth works in the shell but sync fails in server mode](/multi-agent/bucket-federation#auth-works-in-the-shell-but-sync-fails-in-server-mode).
 
 If you are upgrading from an older beads version and previously added remotes
 with raw `dolt remote add`, re-register them with `bd dolt remote add <name>
@@ -915,193 +1141,8 @@ correct, archive the old local Dolt data directory instead of deleting it
 immediately. Keep the backup until the managed city has been pushed or otherwise
 snapshotted.
 
-### Shared Server Mode
-
-On machines with multiple beads projects, each project normally starts its own Dolt server.
-Shared server mode runs a single Dolt server at `~/.beads/shared-server/` that serves all projects:
-
-```bash
-# Enable for this project (config.yaml key)
-bd config set dolt.shared-server true
-
-# Or enable machine-wide via environment variable
-export BEADS_DOLT_SHARED_SERVER=1
-
-# Or enable during init
-bd init --prefix myproject --shared-server
-```
-
-**Benefits:**
-- No port conflicts between projects (single server on port 3308, avoids orchestrator on 3307)
-- Reduced resource usage (one process instead of many)
-- Automatic database isolation (each project uses its own database name)
-
-**How it works:**
-- Server state files (PID, port, lock, log) live in `~/.beads/shared-server/`
-- Dolt data directory: `~/.beads/shared-server/dolt/`
-- Each project's database is stored as a subdirectory (e.g., `~/.beads/shared-server/dolt/myproject/`)
-- The file lock mechanism ensures safe concurrent access from multiple projects
-- Default port is 3308 (not 3307) to avoid conflict with the orchestrator. Override with `BEADS_DOLT_SERVER_PORT` or `dolt.port` in config.yaml
-
-**Important:** Each project on a shared server **must have a unique prefix** (database name).
-Two projects with the same prefix share the same database — if this happens accidentally,
-the project identity check will detect the mismatch and refuse to connect, preventing
-silent data corruption. Always use distinct prefixes when running `bd init --shared-server`.
-
-```bash
-# Check shared server status from any project
-bd dolt status
-
-# Show full configuration including shared mode
-bd dolt show
-```
-
-#### Durability and Dolt history
-
-Saving a write and recording it in Dolt history are separate steps:
-
-- **SQL commit (saved).** When a `bd` write succeeds, its SQL transaction has
-  committed and Dolt has synced it to the shared server's local data
-  directory through its chunk journal. With supported journal-backed Dolt and
-  the journal left at its default (enabled), the write survives the server
-  being killed (SIGKILL, out-of-memory, an ungraceful logout) and is there
-  after the next start. Surviving power loss also depends on the filesystem
-  and device honoring sync. A write still in an open transaction when the
-  server dies is lost, as in any database.
-- **Dolt commit (history).** A Dolt commit records saved changes in version
-  history: what `bd history` shows and what `bd dolt push` sends. With
-  `dolt.auto-commit` set to `batch` or `off`, saved changes wait in the working
-  set (`bd doctor` reports them under "Dolt Status") until you record them
-  yourself:
-
-  ```bash
-  bd dolt commit -m "record pending changes"
-  ```
-
-  A graceful `bd dolt stop` also records them, best-effort. A crash does not
-  discard them: they are still pending after the restart.
-
-A local commit of either kind is not a backup. To keep a copy off the
-machine, push history to a remote, or point `bd backup` at a separate or
-off-machine destination: run `bd backup init <path-or-url>` once, then
-`bd backup sync`. Only `bd backup sync` writes to that destination, so run it
-again to bring the copy up to date.
-
-bd does not turn on Dolt's `behavior.dolt_transaction_commit`, and saving
-writes does not need it. It would turn every SQL transaction into its own Dolt
-commit: history grows faster, Dolt's generic transaction commits take the
-place of bd's per-command messages and authors, and `batch` and `off` modes
-stop batching.
-
-**Server config file.** For a server bd launches with its default
-configuration, bd writes the shared server's config to
-`~/.beads/shared-server/dolt-server-config.yaml` and passes it with
-`--config`. bd rewrites it on every start, so edits to it do not last. When bd
-cannot read the version of the `dolt` it found (`dolt version` fails, times
-out or prints no version), it still launches from that config, leaves out
-the `archive_level` setting, which an older Dolt would refuse, and prints an
-`Info:` line that says so. Earlier bd versions launched such a server with
-command-line flags, and Dolt then wrote a template to
-`~/.beads/shared-server/dolt/config.yaml` that records those flag values and
-leaves its other settings commented out. The bd-launched server does not read
-that template, so its server settings have no effect. bd itself still reads
-the template's `listener.port` when it resolves the shared server's port:
-after `BEADS_DOLT_SERVER_PORT` and bd's port file, ahead of `dolt.port` in
-config.yaml. Servers you configure and run yourself
-(external or proxied) use whatever config you give them.
-
-**SQL file access.** The generated config sets Dolt's `secure_file_priv` to a
-directory of the server's own outside the workspace:
-`~/.beads/secure-file-priv/<id>/files`, where `<id>` is derived from the
-server's state directory (`.beads`, or `~/.beads/shared-server` for the
-shared server); `bd sql 'SELECT @@secure_file_priv'` prints it. Dolt checks
-the server's SQL file statements (`LOAD_FILE`, `LOAD DATA INFILE`,
-`SELECT ... INTO OUTFILE`) against that setting. bd creates the directory that
-holds `files` at every start, readable and writable by you alone, and refuses
-to start the server, saying what to fix, when that directory or anything in
-it is a symlink or is not yours, when other users can write it, or when any
-directory above `~/.beads` (or the directory a symlinked `~/.beads` points
-to) can be written by users other than you and root without the sticky bit.
-A directory group-writable through your own primary group, with no other
-member, counts as yours (a umask of 002 with per-user groups); for any other
-group-writable directory bd says to run `chmod g-w` on it. bd creates
-`~/.beads` and its own directories 0700 whatever your umask, and removes group
-write from them when it finds it, with a one-time note. With no usable home
-directory (`HOME` unset or relative, or a read-only home), bd keeps these
-directories under `bd-<uid>` in `$XDG_RUNTIME_DIR` (when it is a private
-directory of yours), else in an absolute `$TMPDIR`, else in `/tmp`; it must be
-a 0700 directory of your own. bd does not
-create `files` itself, and while it does not exist the server refuses those
-statements (`LOAD_FILE` returns `NULL`). The reason is who can reach the
-server: it runs as you with a passwordless `root` on a loopback port, and
-Dolt's default, an empty `secure_file_priv`, would let any local process that
-can open that port read and write your files through SQL. bd never uses those
-statements. To use them yourself, create `files` and keep the files in it.
-
-A server an older bd started keeps running without the setting until it
-restarts. When bd connects to a server it manages that reports an empty
-`secure_file_priv`, it prints a warning once per command with the restart to
-run, and `bd doctor --server` reports it under SQL File Access.
-
-The setting has limits, measured on Dolt 2.6.0:
-
-- It governs those SQL file statements and nothing else. Dolt's procedures
-  that take a `file://` URL are outside it: `dolt_backup` (`sync`, `sync-url`
-  and `restore`), `dolt_push` to a `file://` remote and `dolt_clone` from one
-  all work on a confined server. They read and write Dolt's own storage
-  format, not files of the caller's choosing, but a process that can open the
-  port can still copy a database into any directory the server can write, and
-  can read any Dolt database the server can read.
-- It names a path, and the server follows a symlink there. bd checks the
-  directory at every start; treat the setting as reducing what SQL on the
-  port can reach, not as a boundary between local users: keep the port away
-  from processes you do not trust.
-
-The proxied server is confined too, to a directory of its own outside the
-workspace: `~/.beads/secure-file-priv/<id>/files`, where `<id>` is derived
-from the proxied root's path (`bd sql 'SELECT @@secure_file_priv'` prints it).
-The checks are the server-mode ones (above). As in server mode, bd does not
-create `files` itself.
-
-bd launches the proxied server from a private copy of its config,
-`proxy-child.launch-config.yaml` in the proxied root, and sets
-`secure_file_priv` in that copy to the private directory, whatever the config
-sets (the config `bd init --proxied-server` generates sets none); your config
-file itself is not changed. To launch with a `secure_file_priv` of the
-config's own instead, set `BEADS_DOLT_SECURE_FILE_PRIV=keep` in your shell
-environment (a `.beads/.env` cannot set it). bd then refuses a config inside
-the workspace or a git work tree (name one elsewhere with
-`BEADS_PROXIED_SERVER_CONFIG`), and a value that is not an absolute path, or
-that resolves (through symlinks) to `/`, to your home directory, a directory
-that holds it or anything inside it other than `~/.beads`, or to a place
-inside the workspace or any git work tree; it warns about one other users can
-write;
-`bd doctor --server` reports a wide value for a server-mode server too. A proxied
-server that is already running keeps the settings it started with until it
-restarts: `bd dolt stop` stops it, and the next `bd` command starts it again.
-
-bd refuses to open the workspace, and says why, when it cannot set the value
-in the copy:
-
-- the config's placeholders, once Dolt expands them, set `secure_file_priv`
-  under two spellings;
-- the edit would need to change YAML that bd does not edit, such as a
-  `system_variables` that is a YAML alias, or an anchored flow mapping
-  (`system_variables: &vars {...}`).
-
-Edit the config so bd can add the setting (or remove the construct). One
-thing to know before editing an old config: a config with no
-`# beads-chosen-listener-port:` line was generated before bd recorded the port
-it chose, and any edit to such a file pins its listener port, so bd no longer
-moves the server to a free port when that one is taken. Deleting the file
-instead has bd generate a new one, with a new port, at the next start.
-
-The directory that holds the proxied root (`.beads` for the default root)
-follows the same rule as the directories above `~/.beads`: when you own it
-and it is group-writable (a clone made under a umask of 002), bd removes group
-write from it, with a note; one any user can write without the sticky bit is
-refused, saying what to run, and one with the sticky bit (as `/tmp` has) is
-warned about.
+Shared server mode, one Dolt server for every project on a machine, is
+described under [Modes of Operation](#shared-server-mode).
 
 ### Root password (proxied-server mode)
 

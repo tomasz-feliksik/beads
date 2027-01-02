@@ -192,6 +192,82 @@ func TestNotClosableUsesOpenChildrenPresenceAsTheDiscriminator(t *testing.T) {
 	})
 }
 
+// TestNotClaimableUsesBlockersPresenceAsTheDiscriminator is not_closable's
+// rule on the claim's code: one code, two refusals, and the `blockers` member
+// is what tells them apart. Present means the LOCAL-BLOCKER refusal — a claim
+// of an issue with a live blocker — and the typed BlockedError comes back
+// whole, wrapping ErrClaimBlocked exactly as the embedded store's own claim
+// refusal does; absent is the status's own not_claimable and stays the
+// ClaimConflictError.
+func TestNotClaimableUsesBlockersPresenceAsTheDiscriminator(t *testing.T) {
+	t.Run("present means a live local blocker", func(t *testing.T) {
+		err := refuseWith(t, 409, `{"status":409,"code":"not_claimable","param":"claim",`+
+			`"blockers":[{"id":"ga-2","kind":"local","type":"blocks"},{"id":"ga-3","kind":"local","type":"waits-for"}]}`, nil, Request{
+			Op: OpUpdateIssue, Method: http.MethodPatch,
+			Path: "/v0/beads/issues/ga-1", IssueID: "ga-1",
+		})
+		var blocked *issueops.BlockedError
+		if !errors.As(err, &blocked) {
+			t.Fatalf("err is %T (%v), want *issueops.BlockedError", err, err)
+		}
+		if blocked.IssueID != "ga-1" {
+			t.Errorf("IssueID = %q, want ga-1, which the request supplied", blocked.IssueID)
+		}
+		if len(blocked.Blockers) != 2 {
+			t.Fatalf("Blockers = %v, want the two the wire named", blocked.Blockers)
+		}
+		if blocked.Blockers[0].ID != "ga-2" || blocked.Blockers[0].Type != types.DepBlocks {
+			t.Errorf("blockers[0] = %+v, want ga-2 blocks", blocked.Blockers[0])
+		}
+		if blocked.Blockers[1].ID != "ga-3" || blocked.Blockers[1].Type != types.DepWaitsFor {
+			t.Errorf("blockers[1] = %+v, want ga-3 waits-for", blocked.Blockers[1])
+		}
+		if !errors.Is(err, issueops.ErrClaimBlocked) {
+			t.Error("the wrapped sentinel does not match ErrClaimBlocked")
+		}
+		if errors.Is(err, issueops.ErrNotClaimable) {
+			t.Error("the local-blocker refusal classified as the status refusal")
+		}
+	})
+
+	// Presence, not length: an empty `blockers` member is still the
+	// local-blocker refusal, never the status refusal a len>0 test would
+	// fall through to.
+	t.Run("present but empty still means the local-blocker refusal", func(t *testing.T) {
+		err := refuseWith(t, 409, `{"status":409,"code":"not_claimable","param":"claim","blockers":[]}`, nil, Request{
+			Op: OpUpdateIssue, Method: http.MethodPatch,
+			Path: "/v0/beads/issues/ga-1", IssueID: "ga-1",
+		})
+		var blocked *issueops.BlockedError
+		if !errors.As(err, &blocked) {
+			t.Fatalf("err is %T (%v), want *issueops.BlockedError", err, err)
+		}
+		if blocked.IssueID != "ga-1" || len(blocked.Blockers) != 0 {
+			t.Errorf("BlockedError = %+v, want ga-1 with no blockers", blocked)
+		}
+		if !errors.Is(err, issueops.ErrClaimBlocked) || errors.Is(err, issueops.ErrNotClaimable) {
+			t.Errorf("err = %v, want ErrClaimBlocked and not ErrNotClaimable", err)
+		}
+	})
+
+	t.Run("absent means the status refusal", func(t *testing.T) {
+		err := refuseWith(t, 409, `{"status":409,"code":"not_claimable","param":"claim","issue_status":"closed"}`, nil, Request{
+			Op: OpUpdateIssue, Method: http.MethodPatch,
+			Path: "/v0/beads/issues/ga-1", IssueID: "ga-1",
+		})
+		var conflict *issueops.ClaimConflictError
+		if !errors.As(err, &conflict) {
+			t.Fatalf("err is %T (%v), want *issueops.ClaimConflictError", err, err)
+		}
+		if !errors.Is(err, issueops.ErrNotClaimable) {
+			t.Errorf("the wrapped sentinel does not match ErrNotClaimable: %v", err)
+		}
+		if errors.Is(err, issueops.ErrClaimBlocked) {
+			t.Error("the status refusal classified as the local-blocker refusal")
+		}
+	})
+}
+
 func TestDependencyCycleUsesIssueIDPresenceAsTheDiscriminator(t *testing.T) {
 	// The hierarchy refusal and the scheduling cycle share one code because they
 	// share one recovery. The typed distinction rides on the extension members.
@@ -816,4 +892,86 @@ func TestIdempotencyExpiredReconstructsTheTypedRefusal(t *testing.T) {
 	if !errors.As(bare, &expired) || !expired.ClosedAt.IsZero() || expired.ID != "" {
 		t.Errorf("bare 410 = %+v, want an IdempotencyExpiredError with no id and the zero time", expired)
 	}
+}
+
+// cellUnsupportedClose is what a Beads Cloud cell answers a close that carries
+// a revision guard. Its BDP backend keeps opaque per-resource revisions, so it
+// cannot honor bd's integer expected_version, and it refuses the request before
+// writing anything. The code is the cell's own; this client's table does not
+// know it, so the status decides.
+const cellUnsupportedClose = `{"title":"Not Implemented","status":501,"code":"unsupported",` +
+	`"detail":"operation \"Close(ExpectedVersion)\" is not supported by the bdp backend","request_id":"r501"}`
+
+func guardedClose(t *testing.T) Request {
+	t.Helper()
+	path, err := IssueMethodPath("bd-1", MethodClose)
+	if err != nil {
+		t.Fatalf("IssueMethodPath: %v", err)
+	}
+	return Request{Op: OpCloseIssue, Method: http.MethodPost, Path: path, IssueID: "bd-1", Actor: "a",
+		Body: map[string]string{"actor": "a", "expected_version": "7"}}
+}
+
+// TestA501IsAnUnsupportedOperation pins the 501 arm of the default branch. A 501
+// says the server cannot do what was asked, so the caller gets the portable
+// *issueops.ErrUnsupported, which a guarded write's classifier and every degrade
+// path already match. It must not be ErrServerFault, which says the server
+// failed at something it can do.
+func TestA501IsAnUnsupportedOperation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		req  Request
+	}{
+		{"a cell refusing a revision-guarded close", cellUnsupportedClose, guardedClose(t)},
+		{"a 501 that is not a problem document", `<html><title>501 Not Implemented</title></html>`, listIssues()},
+		{"a 501 with no body", ``, listIssues()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := refuseWith(t, http.StatusNotImplemented, tc.body, nil, tc.req)
+			var unsup *issueops.ErrUnsupported
+			if !errors.As(err, &unsup) {
+				t.Fatalf("err = %v (%T), want it to reach *issueops.ErrUnsupported", err, err)
+			}
+			if unsup.Op != tc.req.Op || unsup.Backend != "http" || unsup.Capability != "" {
+				t.Errorf("ErrUnsupported = %+v, want Op %q, Backend http and no capability", *unsup, tc.req.Op)
+			}
+			if errors.Is(err, ErrServerFault) {
+				t.Error("a 501 still reads as a server fault")
+			}
+			var problem *ProblemError
+			if !errors.As(err, &problem) {
+				t.Fatalf("err is %T, want *ProblemError", err)
+			}
+			if problem.Status != http.StatusNotImplemented {
+				t.Errorf("Status = %d, want 501", problem.Status)
+			}
+			if problem.Retryable() {
+				t.Error("a 501 is retryable; the same request is refused for as long as the server runs over that backend")
+			}
+		})
+	}
+
+	t.Run("the server's own words stay the text", func(t *testing.T) {
+		msg := refuseWith(t, http.StatusNotImplemented, cellUnsupportedClose, nil, guardedClose(t)).Error()
+		for _, want := range []string{
+			"closeIssue: bd serve at ",
+			"answered 501 unsupported",
+			`operation "Close(ExpectedVersion)" is not supported by the bdp backend`,
+			"(request_id r501)",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("Error() = %q, want it to contain %q", msg, want)
+			}
+		}
+	})
+
+	t.Run("a code the client knows still decides", func(t *testing.T) {
+		// TestCodeIsTheOnlyDispatchKey's rule: the table outranks the status.
+		err := refuseWith(t, http.StatusNotImplemented, `{"status":501,"code":"internal","request_id":"r502"}`, nil, listIssues())
+		var unsup *issueops.ErrUnsupported
+		if errors.As(err, &unsup) || !errors.Is(err, ErrServerFault) {
+			t.Errorf("a 501 coded internal = %v, want ErrServerFault", err)
+		}
+	})
 }

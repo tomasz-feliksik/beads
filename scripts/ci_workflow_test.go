@@ -2683,18 +2683,25 @@ func TestPRCIGateFastChecksTokens(t *testing.T) {
 	}
 
 	// The migration step runs only the delta half (checks C, D and E) of
-	// check-migration-hygiene.sh against the PR's base; the tree half is
-	// //scripts/repochecks:migration_hygiene_test.
+	// check-migration-hygiene.sh; the tree half is
+	// //scripts/repochecks:migration_hygiene_test. Its base is the .beads
+	// guard's: origin/<base branch> on pull_request, the queue's base commit
+	// on merge_group. pull_request.base.sha stays behind when the base
+	// branch moves, and a diff from it charges the pull request with the
+	// base branch's own migration changes (#6588;
+	// TestMergeQueueMigrationHygieneBase runs the step on that shape).
 	migrationHygiene := job.step(t, "Run migration hygiene checks")
-	const wantBaseSHA = "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}"
-	if migrationHygiene.Env["BASE_SHA"] != wantBaseSHA {
-		t.Errorf("fast-checks migration-hygiene step env BASE_SHA = %q, want %q", migrationHygiene.Env["BASE_SHA"], wantBaseSHA)
+	if _, ok := migrationHygiene.Env["BASE_SHA"]; ok {
+		t.Errorf("fast-checks migration-hygiene step sets env BASE_SHA = %q; the run script derives the base", migrationHygiene.Env["BASE_SHA"])
+	}
+	if migrationHygiene.Env["MERGE_GROUP_BASE_SHA"] != "${{ github.event.merge_group.base_sha }}" ||
+		!strings.Contains(migrationHygiene.Run, `base="${MERGE_GROUP_BASE_SHA:-origin/${GITHUB_BASE_REF:-main}}"`) ||
+		!strings.Contains(migrationHygiene.Run, `BASE_SHA="$base" ./scripts/check-migration-hygiene.sh`) ||
+		strings.Contains(migrationHygiene.Run, "${{") || strings.Contains(fmt.Sprint(migrationHygiene.Env), "pull_request.base.sha") {
+		t.Errorf("fast-checks migration-hygiene step must diff merge_group.base_sha (merge queue) or origin/$GITHUB_BASE_REF (pull_request), never pull_request.base.sha, without interpolating expressions: env %v\n%s", migrationHygiene.Env, migrationHygiene.Run)
 	}
 	if migrationHygiene.Env["MIGRATION_HYGIENE_SCOPE"] != "delta" {
 		t.Errorf("fast-checks migration-hygiene step MIGRATION_HYGIENE_SCOPE = %q, want delta", migrationHygiene.Env["MIGRATION_HYGIENE_SCOPE"])
-	}
-	if migrationHygiene.Run != "./scripts/check-migration-hygiene.sh" {
-		t.Errorf("fast-checks migration-hygiene step run = %q", migrationHygiene.Run)
 	}
 }
 
@@ -6686,6 +6693,56 @@ func TestDoltImagePullWorkflowsUseRetryHelper(t *testing.T) {
 		if strings.Contains(text, "docker pull "+doltSQLServerImage) {
 			t.Errorf("%s still pulls the Dolt image without retries", name)
 		}
+	}
+}
+
+// TestPRPreflightPlatformsRunsTheOSKeychainTests: bd's named-remote login
+// stores run natively on both preflight legs, macOS and Windows, whose
+// keychains no Linux lane reaches. The step is required on every leg, shares
+// the restored build cache, and runs the script that owns the test list and
+// opts in to the round trip through the OS keychain. What the script does
+// with macOS's keychains around that round trip is pinned by running it
+// against a stub security(1) (TestOSKeychainScriptUsesAThrowawayMacOSKeychain).
+func TestPRPreflightPlatformsRunsTheOSKeychainTests(t *testing.T) {
+	const (
+		jobName  = "pr-preflight-platforms"
+		stepName = "Exercise the OS keychain and the login file store"
+	)
+	workflow := readCIWorkflow(t, "pr.yml")
+	job := workflow.job(t, jobName)
+	if job.If != ciScopePlatformsIf || job.ContinueOnError {
+		t.Fatalf("%s is bypassable: if=%q continue-on-error=%v", jobName, job.If, job.ContinueOnError)
+	}
+	if got := matrixIncludeHosts(job.Strategy.Matrix.Include); !equalStrings(got, []string{"macos-latest", "windows-latest"}) {
+		t.Fatalf("%s matrix os = %v, want the macOS and Windows hosts", jobName, got)
+	}
+	step := job.step(t, stepName)
+	if step.If != "" || step.Shell != "bash" || step.Env["GOCACHE"] != goBuildCachePath("non-race") ||
+		(step.ContinueOnError != nil && step.ContinueOnError != false) {
+		t.Fatalf("OS keychain step is conditional, optional, or misses the restored cache: %+v", step)
+	}
+	assertStepRunsExactly(t, job, stepName, `bash scripts/ci/test-os-keychain.sh "$RUNNER_OS"`)
+	assertStepsBefore(t, job, []string{"Set up Go", "Restore non-race Go build cache"}, []string{stepName})
+	script, err := os.ReadFile(filepath.Join(sourceRepoRoot(t), "scripts", "ci", "test-os-keychain.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"export BD_TEST_REAL_KEYCHAIN=1", "real=TestRealKeychainRoundTrip", "expect PASS \"$real\""} {
+		if !strings.Contains(string(script), want) {
+			t.Errorf("scripts/ci/test-os-keychain.sh lost %q", want)
+		}
+	}
+}
+
+// TestMacOSReleaseArchivesShipThirdPartyLicenses: the macOS archives are
+// packaged by hand in release.yml, not by goreleaser, and macOS is the only
+// platform that compiles go-keyring's keyring_darwin.go (Apache-2.0) and its
+// shellescape (MIT). Their notices are in THIRD_PARTY_LICENSES, which those
+// archives must carry like every other.
+func TestMacOSReleaseArchivesShipThirdPartyLicenses(t *testing.T) {
+	step := readCIWorkflow(t, "release.yml").job(t, "goreleaser-macos").step(t, "Package archives")
+	if !strings.Contains(step.Run, `cp LICENSE THIRD_PARTY_LICENSES README.md CHANGELOG.md "$staging/"`) {
+		t.Errorf("the macOS release archives do not copy THIRD_PARTY_LICENSES:\n%s", step.Run)
 	}
 }
 

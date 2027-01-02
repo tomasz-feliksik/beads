@@ -9,6 +9,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"github.com/steveyegge/beads/internal/httpclient/wire"
 )
 
 // TargetFileName is the per-user, untracked activation sidecar that names the
@@ -68,6 +71,21 @@ type Target struct {
 	// but this one, so it must never be installed system-wide or exported via
 	// SSL_CERT_FILE.
 	CAFile string
+	// Protocol is the wire this workspace speaks to the server, set by
+	// `bd connect --protocol`: "" or "v0" is the v0 HTTP surface, "bdp" sends
+	// every v0 operation as a BDP call (wire.ProtocolBDP). An absent value in
+	// the sidecar is v0, so every sidecar written before the flag keeps
+	// working.
+	Protocol string
+	// ProtocolPreference records the requested mode independently of the verified wire. Empty for older connections.
+	ProtocolPreference string
+	// V0NotOffered records that `bd connect --protocol bdp` found a BDP
+	// service offering none of bd's v0 operations (a native BDP server). The
+	// workspace is connected to it all the same; every v0-backed command is
+	// then refused locally with wire.V0NotOfferedError. Meaningful only for
+	// bdp.
+	V0NotOffered bool
+
 	// sidecarDir is the beads directory whose http_target.json this Target
 	// was loaded from, set by LoadTarget when the sidecar names a ca_file.
 	// The dial then vets that ca_file against the workspace (see
@@ -106,7 +124,9 @@ func withoutUserinfo(u *url.URL) *url.URL {
 
 // targetFile is the on-disk sidecar. `api` is recorded so a future path major
 // can be detected without a handshake; D6 still gates on the server's own
-// api_version.
+// api_version. It names bd's operation set, not the wire: a workspace
+// connected over BDP (`protocol: "bdp"`) still runs the v0 operations, called
+// as `sys/packages/asbuilt/<operationId>`, so it records "v0" too.
 type targetFile struct {
 	URL             string `json:"url"`
 	ExpectProjectID string `json:"expect_project_id,omitempty"`
@@ -120,6 +140,12 @@ type targetFile struct {
 	// It is still parsed, so such a sidecar loads, but it grants nothing and
 	// is never written: see Target.AllowInsecureCredential.
 	AllowPlaintext bool `json:"allow_plaintext,omitempty"`
+	// Protocol mirrors Target.Protocol; absent is v0, and v0 is written as
+	// absent. The optional preference records how the wire was chosen.
+	Protocol           string `json:"protocol,omitempty"`
+	ProtocolPreference string `json:"protocol_preference,omitempty"`
+	// V0NotOffered mirrors Target.V0NotOffered.
+	V0NotOffered bool `json:"v0_not_offered,omitempty"`
 }
 
 // TargetPath is the sidecar's location for a workspace.
@@ -150,16 +176,30 @@ func LoadTarget(beadsDir string) (Target, error) {
 	}
 	u, err := url.Parse(f.URL)
 	if err != nil {
+		// url.Error repeats the input, userinfo and all; an "@" may
+		// introduce a credential, so such a url is not repeated at all.
+		if strings.Contains(f.URL, "@") {
+			return Target{}, fmt.Errorf("parsing url in %s: the url does not parse (not shown: it contains \"@\", which may carry a credential)", TargetFileName)
+		}
 		return Target{}, fmt.Errorf("parsing url in %s: %w", TargetFileName, err)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return Target{}, fmt.Errorf("url in %s has scheme %q; want http or https", TargetFileName, u.Scheme)
+	}
+	if u.Host == "" {
+		// An opaque url ("https:alice:pw@host") parses with no host and no
+		// userinfo; it is not repeated, since what follows the scheme may
+		// be a credential.
+		return Target{}, fmt.Errorf("url in %s names no host (not shown); re-run `bd connect --force <url>` with scheme://host", TargetFileName)
 	}
 	if err := checkNoUserinfo(u); err != nil {
 		return Target{}, err
 	}
 	if err := checkCAFileAbsolute(f.CAFile); err != nil {
 		return Target{}, err
+	}
+	if _, err := wire.ParseProtocol(f.Protocol); err != nil {
+		return Target{}, fmt.Errorf("%s: %w", TargetFileName, err)
 	}
 	// f.AllowPlaintext is deliberately not mapped: a file in the workspace
 	// cannot grant a plaintext credential (Target.AllowInsecureCredential).
@@ -168,6 +208,9 @@ func LoadTarget(beadsDir string) (Target, error) {
 	// BEADS_HTTP_CA_FILE are how it is replaced). The dial vets it, on the
 	// path it opens, and refuses to trust it (resolveCAFile, readCAFile).
 	t := Target{
+		Protocol:             f.Protocol,
+		ProtocolPreference:   f.ProtocolPreference,
+		V0NotOffered:         f.V0NotOffered,
 		BaseURL:              u,
 		ExpectProjectID:      f.ExpectProjectID,
 		CAFile:               f.CAFile,
@@ -224,10 +267,18 @@ func SaveTarget(beadsDir string, t Target) error {
 		return err
 	}
 	f := targetFile{
-		ExpectProjectID: t.ExpectProjectID,
-		API:             "v0",
-		CAFile:          t.CAFile,
-		PreviousBackend: t.PreviousBackend,
+		ProtocolPreference: t.ProtocolPreference,
+		ExpectProjectID:    t.ExpectProjectID,
+		API:                "v0",
+		CAFile:             t.CAFile,
+		PreviousBackend:    t.PreviousBackend,
+	}
+	switch p, err := wire.ParseProtocol(t.Protocol); {
+	case err != nil:
+		return err
+	case p == wire.ProtocolBDP:
+		f.Protocol = string(p)
+		f.V0NotOffered = t.V0NotOffered
 	}
 	if t.BaseURL != nil {
 		f.URL = t.BaseURL.String()

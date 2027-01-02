@@ -1,16 +1,11 @@
 # CLI compatibility
 
-These notes come from `main`'s 1.4.0 docs. On the 1.4 release line (this
-branch) the HTTP section describes Beads 1.4.1; any other section or
-paragraph that names `main` describes a change that is not in the 1.4
-release line.
+These notes cover `main` unless a release is named. The HTTP and GitHub sync
+sections distinguish Beads 1.4.0 and 1.4.1 from changes on `main`.
 For a released binary, start with the [release notes](https://github.com/gastownhall/beads/releases)
 and the [CLI reference](https://beads.gascity.com/cli-reference/index).
 
-## Memory keys and date filters on main
-
-Beads 1.4 behaves as the [README](../README.md) describes; this section
-describes `main`.
+## Memory keys and date filters
 
 `bd remember some-key` recalls an exact key, including long and dotted ones
 like `api.v2`. A missing key fails without storing anything. Use `--key some-key`
@@ -37,9 +32,10 @@ children hidden until a writable read has woken the parent.
 
 ## Schema version guard
 
-Beads 1.4 checks embedded and direct server connections, proxied workspaces
-and `bd serve` startup ([#8388](https://github.com/gastownhall/beads/pull/8388)
-shipped in 1.4.0).
+Beads 1.4.0 and later check embedded and direct server connections,
+proxied-server workspaces and `bd serve` startup. The proxied and `bd serve`
+checks ([#8388](https://github.com/gastownhall/beads/pull/8388)) shipped in
+1.4.0.
 
 `bd` checks the database schema version at open time. If the database has been
 migrated by a newer binary and an older binary tries to open it, `bd` exits
@@ -89,7 +85,12 @@ overrides, the rest of the dolt-owned `DOLT_*` namespace (such as
 each. Any `BEADS_*` or `BD_*` key named as a command or executable (ending in
 `_COMMAND`, `_BIN` or `_BINARY`) is ignored the same way, as are the http
 backend's bearer token `BEADS_HTTP_TOKEN` and plaintext grant
-`BEADS_HTTP_ALLOW_INSECURE`, the token file `bd serve` accepts bearers from
+`BEADS_HTTP_ALLOW_INSECURE`, the credential helper protocol's own variables
+(any key starting `BEADS_CREDENTIAL_`), any `BEADS_*` or `BD_*` key ending in
+`_SECRET` (except the documented `BD_LINEAR_OAUTH_CLIENT_SECRET`; a cloned
+repository must not supply a secret a credentials-file section might name),
+a named remote's selection `BD_REMOTE` and bearer variables `BD_TOKEN_*`,
+the token file `bd serve` accepts bearers from
 (`BEADS_SERVE_TOKEN_FILE`), and the files bd writes to: the heap profile and
 MemStats summary (`BEADS_MEM_PROFILE`, `BEADS_MEM_STATS`) and the proxied Dolt
 server's log (`BEADS_PROXIED_SERVER_LOG`). Values in `.beads/.env` are taken
@@ -167,16 +168,10 @@ Use `bd ready --json` for machine-readable results.
   See the [1.4.0 HTTP divergence ledger](https://github.com/gastownhall/beads/blob/v1.4.0/engdocs/design/http-divergence-ledger.md)
   for the full list of differences, including claim behavior in row L14.
 
-### Changes in Beads 1.4.1
+### Changes in Beads 1.4.1 and on main
 
-See the [HTTP divergence ledger](design/http-divergence-ledger.md) for this
-release line. `bd unclaim` releases through the server (`issues.release`),
-which decides who holds the issue, and `bd duplicate` / `bd supersede` add
-the edge and close the source in one `issues:batchApply`; against a server
-that does not advertise the token, the command refuses before sending any
-write.
-
-In 1.4.1, `bd close --claim-next` needs a server that
+See the [current HTTP divergence ledger](design/http-divergence-ledger.md).
+In 1.4.1 and on `main`, `bd close --claim-next` needs a server that
 advertises `issues.batchClose.claimNext` and applies the external-dependency
 policy itself (`policy.external_dependencies`), as a current `bd serve` does.
 Against any other server it closes nothing; close without it, then run
@@ -185,11 +180,29 @@ Against any other server it closes nothing; close without it, then run
 builds without their claim-order fix, the hosted Beads Cloud among them until
 its next upgrade, claim in `hybrid` order.
 
-In 1.4.1, `bd update -s closed` records `closed_by_session` (from `--session`,
+In Beads 1.4.1 (not yet on `main`), `bd unclaim` releases through the server
+(`issues.release`), which decides who holds the issue, and `bd duplicate` /
+`bd supersede` add the edge and close the source in one `issues:batchApply`.
+Against a server that does not advertise the token, the command refuses
+before sending any write.
+
+In 1.4.1 and on `main`, `bd update -s closed` records `closed_by_session` (from `--session`,
 `CLAUDE_SESSION_ID` or `CLAUDE_CODE_SESSION_ID`) against a server that
 advertises `issues.update.closedBySession`. Older servers, and Beads Cloud
 today, cannot take it. There bd omits the session with a notice on stderr
 and the close itself happens as usual. `bd close` records the session everywhere.
+
+On `main`, `bd unclaim` releases through the server (`issues.release`),
+which decides who holds the issue, and `bd duplicate` / `bd supersede` add
+the edge and close the source in one `issues:batchApply`. Against a server
+that does not advertise the token, the command refuses before sending any
+write.
+
+On `main`, `bd defer`, `bd undefer`, `bd note`, `bd priority` and `bd edit`
+work over HTTP: each sends the server's `updateIssue`, as `bd update` does,
+where Beads 1.4.0 refused them. Over HTTP a template is refused, as an update
+of one is. `bd defer` and `bd undefer` exit 1 when any id fails, on every
+workspace.
 
 ### Dependencies, routing and history in both versions
 
@@ -222,21 +235,99 @@ non-loopback server over plain `http://` is refused by default (a bearer
 credential would cross the network unencrypted); use `https://`. Loopback
 means `localhost`, `127.0.0.0/8` and `::1`: `0.0.0.0` and `[::]` are bind
 addresses and count as non-loopback, and the http backend never sends a
-loopback request through `HTTP_PROXY`. In 1.4.1, `--allow-plaintext` lets
-`bd connect`'s own handshake through and is not recorded; every later command
-sends a credential over plain http only with `BEADS_HTTP_ALLOW_INSECURE` set
-in your shell environment, scoped to the server (`=host:port`, or `=host` for
-any port) or `=1` for every server. Nothing in `http_target.json` can grant
-it: the sidecar lives in the workspace, so a repository can ship one. For the
-same reason bd trusts a `ca_file` in the sidecar (`bd connect --ca-file`) only
+loopback request through `HTTP_PROXY`. `--allow-plaintext` lets `bd connect`'s
+own handshake through and is not recorded; every later command sends a
+credential over plain http only with `BEADS_HTTP_ALLOW_INSECURE` set in your
+shell environment, scoped to the server (`=host:port`, or `=host` for any
+port) or `=1` for every server. Nothing in `http_target.json` can grant it:
+the sidecar lives in the workspace, so a repository can ship one. For the same
+reason bd trusts a `ca_file` in the sidecar (`bd connect --ca-file`) only
 when the file it opens is outside the workspace and every git checkout
 enclosing it, is not under `/proc` or `/dev`, and passes the usual CA file
 ownership and permission checks; otherwise the command refuses with the fixes
 (`bd connect <url> --ca-file <file>`, `BEADS_HTTP_CA_FILE` in the shell
-environment, or `bd connect --clear`). (In 1.4.0, `--allow-plaintext` was
-remembered in the sidecar for every later command against that server.)
-Switching a workspace that already selects a different backend needs
-`--force`.
+environment, or `bd connect --clear`). Switching a workspace that already
+selects a different backend needs `--force`.
+
+In Beads 1.4.1 (not yet on `main`), `--allow-plaintext` lets only
+`bd connect`'s own handshake through and is not recorded: every later command
+sends a credential over plain http only with `BEADS_HTTP_ALLOW_INSECURE` set
+in your shell environment, scoped to the server (`=host:port`, or `=host` for
+any port) or `=1` for every server. Loopback means `localhost`,
+`127.0.0.0/8` and `::1`; `0.0.0.0` and `[::]` are bind addresses and count as
+non-loopback. Nothing in `http_target.json` can grant plain http, and 1.4.1
+trusts a sidecar `ca_file` only when the file is outside the workspace and
+every git checkout enclosing it and is not under `/proc` or `/dev`; otherwise
+the command refuses with the fixes (`bd connect <url> --ca-file <file>`,
+`BEADS_HTTP_CA_FILE` in the shell environment, or `bd connect --clear`).
+On `main`, as in 1.4.0, `--allow-plaintext` is still recorded in the
+sidecar for every later command against that server.
+
+On `main`, a credentials-file section can also run a credential helper
+instead of holding a token: `method = helper` with `helper = <name>` runs
+`bd-credential-<name>` from `PATH` (an absolute `helper = /path` binds one
+file), and every `helper.<key> = value` goes to the helper as configuration.
+The helper speaks `beads.credential/v1`
+([credential-helper-v1.md](design/credential-helper-v1.md)): bd passes the
+request in `BEADS_CREDENTIAL_REQUEST`, strips `BEADS_*`, `BD_*`,
+`.beads/.env` and `client_secret_env` variables from its environment, gives
+it 30s, kills its process group on a timeout or Ctrl-C, reuses its token in
+the process until it expires, and after a 401 asks it once for a new one.
+Such a section may hold only `method`, `helper`, lower-case `helper.<key>`
+keys and `password` (ignored, kept for older bd); any other key is an error.
+
+On `main`, `bd auth status` shows which of those rungs would supply the
+credential for the workspace's server (or a `<url>`), without printing it or
+sending anything; `bd auth status --check` also asks the server whether it
+accepts it. A login `bd remote login` saved for the server's URL is sent
+ahead of the ladder, and `bd auth status` reports that login instead
+(`active: "saved_login"` in `--json`, with a `saved_login` object).
+`bd auth token <url>` prints the token for scripts.
+`bd auth login [<url>]` runs the section's method's login step: a helper's
+`login` action (interactive, in bd's foreground process group), or one
+`client_credentials` mint to prove the client id and secret (the token is
+kept for later commands only with the disk token cache; with
+`token_cache = process` it ends with the command). An interrupted login
+sends the helper SIGINT, kills it 0.5s later if it is still running, and
+restores the terminal settings; since the helper shares bd's process group,
+only the helper process is stopped, and a helper must stop anything it
+started itself. `bd auth logout
+[<url>]` runs a helper's `logout` action (in its own process group, killed if
+bd is interrupted), or deletes bd's cached `client_credentials` tokens for the
+section, including those a rotated secret left. Neither prints a token or a
+secret, and logout deletes only files bd owns. A token from
+`BEADS_HTTP_TOKEN` or `BEADS_HTTP_TOKEN_COMMAND`, or a static password, has
+nothing to log in to or out of: both say how it is configured and exit 3;
+a section such a variable hides keeps its cached tokens until the variable
+is unset and `bd auth logout` is run again. A logout that cannot trust or
+fully clear bd's token cache warns and exits 1.
+With no section for the server, login exits 1 and shows one to add. Both
+take `--json` (schema_version 1).
+
+On `main`, a credentials-file `[host:port]` section with only `password =` is
+still a static bearer. A section with `method = client_credentials` makes bd
+mint the token itself with the OAuth 2.0 client credentials grant, which
+replaces a `curl` recipe in `BEADS_HTTP_TOKEN_COMMAND`:
+
+```ini
+[api.example.com:443]
+method             = client_credentials
+token_endpoint     = https://auth.example.com/oauth2/token
+client_id          = svc-ci-7
+client_secret_file = /home/ci/.config/beads/svc-ci-7.secret
+scope              = beads:read beads:write
+```
+
+The secret file must be owner-only (`chmod 600`); `client_secret_env =
+NAME` reads it from a variable a project `.beads/.env` can never set
+instead. The token goes only to that section's server, the secret only to
+the token endpoint (https, or plain http to a loopback address), and a token
+is reused until shortly before it expires. bd processes that use the same
+credentials file share one token through an owner-only cache in `auth/cc/`
+beside it, so many short bd processes mint about once per token lifetime;
+`token_cache = process` keeps tokens in memory only. `bd auth status` shows
+the section's configuration and the cache without reading the secret or
+minting. See `engdocs/design/oauth-client-credentials.md`.
 
 ### Retries and timeouts
 
@@ -256,9 +347,10 @@ the retry. On Windows a reset connection is retried only when it surfaces as
 an early EOF, because the check matches the Unix reset error (`ECONNRESET`),
 which a Windows reset (`WSAECONNRESET`) is not. A write gets no
 header timer (the server answers a write only after it commits, so a large
-one can be slow and healthy) and is never retried; if the 60s bound expires
-after it was sent but before its headers, it fails with an error naming the
-server's host, because it may or may not have been applied. A batch apply of
+one can be slow and healthy) and is not retried after a stall or a reset; if
+the 60s bound expires after it was sent but before its headers, it fails with
+an error naming the server's host, because it may or may not have been
+applied. A batch apply of
 more than 100 items (a large `bd create --graph` plan, say) gets 6 minutes
 instead of 60s, because `bd serve` gives such a request its
 `--large-apply-ceiling` (5 minutes by default) and finishes it even after the
@@ -274,13 +366,26 @@ reported as above.
 A read the server answers with a 503 (`busy`, `db_unavailable`) or a 429
 (rate limited, as a gateway in front of the server answers) is sent again,
 including the context read, and so is the idempotent lease heartbeat; a
-write never is. One read makes at most 3 attempts. Between them it waits the
-server's `Retry-After` (bounded at 30s), or, when the server named none, a
+write is not, with the one exception below. One read makes at most 3
+attempts. Between them it waits the server's `Retry-After` (bounded at 30s),
+or, when the server named none, a
 backoff from 200ms doubling to at most 5s, plus up to half that again as
 jitter, capped at 1s. The waits before jitter may add up to at most 10s: a
 `Retry-After` that would carry them past it is not waited out, and the
 command fails with the server's answer instead, so a single `Retry-After`
 above 10s fails at once while two 5s ones are both waited.
+
+Apart from the one resend after a refreshed credential (a 401), a write is
+sent again after one answer only: a 503 whose problem has `code`
+`unavailable` and `reason` `not_forwarded`. A hosted gateway (Beads Cloud's)
+sends it when it turned the request away before sending it on to the
+project's service, because every slot was in use, so nothing was applied.
+Such a write is sent again unchanged, within the same bounds as a read: at
+most 3 attempts, and the same waits and 10s cap. Every other refusal of a
+write is reported as it came: the gateway's other 503s, `bd serve`'s own, a
+429, and the gateway's 502 `outcome_unknown`, which means the write may have
+been applied. Over BDP (`--protocol bdp`) the `not_forwarded` refusal is not
+resent.
 
 ### External dependency policy
 
@@ -331,7 +436,7 @@ multi-tenant case. This surface is EXPERIMENTAL: pin an exact beads version.
 
 ## How sync handles multiple repositories, renames and transfers
 
-### Repository matching in Beads 1.4.0
+### Repository matching in Beads 1.4.0 and 1.4.1
 
 `bd github sync` (and `bd github pull`/`push`) syncs the one repository named
 by `github.owner` and `github.repo`, but a database can hold beads from
@@ -373,7 +478,7 @@ which sync reads from GitHub first. If GitHub answers that request with a 404,
 push and conflict detection handle the issue as the configured repository's;
 any other failure stops the command, as above.
 
-## macOS user configuration on main
+## macOS user configuration
 
 On macOS, bd no longer reads `~/Library/Application Support/bd/config.yaml` or the global `~/Library/Application Support/beads/PRIME.md`: probing that folder can raise a macOS privacy prompt (GH#8113). The macOS user config directory is now `$XDG_CONFIG_HOME` when set, otherwise `~/.config`, for both `bd/config.yaml` and `beads/PRIME.md`.
 
@@ -432,7 +537,7 @@ The automatic repair skips the mutation journal, so consumers must refresh
 their readiness snapshot. The reported total counts flag flips, possibly
 more than one per row. It is not a count of rows 0059 broke.
 
-### Repositories that manage their own hooks or .gitignore (main)
+### Repositories that manage their own hooks or .gitignore
 
 A repository that runs its own hook manager, or keeps its own `.beads/.gitignore`,
 can disable automatic changes. Commit the settings in `.beads/config.yaml`

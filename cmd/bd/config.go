@@ -225,13 +225,13 @@ var configSetCmd = &cobra.Command{
 			if jsonOutput {
 				if err := outputJSON(map[string]interface{}{
 					"key":      key,
-					"value":    value,
+					"value":    displayConfigValue(key, value),
 					"location": location,
 				}); err != nil {
 					return err
 				}
 			} else {
-				fmt.Printf("Set %s = %s (in %s)\n", key, value, location)
+				fmt.Printf("Set %s = %s (in %s)\n", key, displayConfigValue(key, value), location)
 			}
 			printConfigSideEffects(checkConfigSetSideEffects(key, value))
 			return nil
@@ -300,12 +300,12 @@ var configSetCmd = &cobra.Command{
 		if jsonOutput {
 			if err := outputJSON(map[string]string{
 				"key":   result.Key,
-				"value": result.Value,
+				"value": displayConfigValue(result.Key, result.Value),
 			}); err != nil {
 				return err
 			}
 		} else {
-			fmt.Printf("Set %s = %s\n", result.Key, result.Value)
+			fmt.Printf("Set %s = %s\n", result.Key, displayConfigValue(result.Key, result.Value))
 		}
 		printConfigSideEffects(checkConfigSetSideEffects(result.Key, result.Value))
 		return nil
@@ -615,14 +615,14 @@ var configGetCmd = &cobra.Command{
 			if jsonOutput {
 				return outputJSON(map[string]interface{}{
 					"key":      key,
-					"value":    value,
+					"value":    displayConfigValue(key, value),
 					"location": "config.yaml",
 				})
 			}
 			if value == "" {
 				fmt.Printf("%s (not set in config.yaml)\n", key)
 			} else {
-				fmt.Printf("%s\n", value)
+				fmt.Printf("%s\n", displayConfigValue(key, value))
 			}
 			return nil
 		}
@@ -663,7 +663,7 @@ var configGetCmd = &cobra.Command{
 		if jsonOutput {
 			return outputJSON(map[string]string{
 				"key":   result.Key,
-				"value": result.Value,
+				"value": displayConfigValue(result.Key, result.Value),
 			})
 		}
 		// "(not set)" also prints for a key stored as the empty string: the
@@ -671,7 +671,7 @@ var configGetCmd = &cobra.Command{
 		if result.Value == "" {
 			fmt.Printf("%s (not set)\n", result.Key)
 		} else {
-			fmt.Printf("%s\n", result.Value)
+			fmt.Printf("%s\n", displayConfigValue(result.Key, result.Value))
 		}
 		return nil
 	},
@@ -740,7 +740,7 @@ var configListCmd = &cobra.Command{
 		stored := result.Settings
 
 		if jsonOutput {
-			return outputJSON(stored)
+			return outputJSON(displayConfigMap(stored))
 		}
 
 		if len(stored) == 0 {
@@ -756,7 +756,7 @@ var configListCmd = &cobra.Command{
 
 		fmt.Println("\nConfiguration:")
 		for _, k := range keys {
-			fmt.Printf("  %s = %s\n", k, stored[k])
+			fmt.Printf("  %s = %s\n", k, displayConfigValue(k, stored[k]))
 		}
 
 		// The OTHER sources, reported beside the stored ones rather than merged
@@ -779,7 +779,7 @@ func showConfigYAMLOverrides(dbConfig map[string]string) {
 		if envName := config.EnvVarName(key); envName != "" {
 			envValue := os.Getenv(envName)
 			if envValue != dbValue {
-				envWarnings = append(envWarnings, fmt.Sprintf("  %s: DB has %q, but env %s=%q takes precedence", key, dbValue, envName, envValue))
+				envWarnings = append(envWarnings, fmt.Sprintf("  %s: DB has %q, but env %s=%q takes precedence", key, displayConfigValue(key, dbValue), envName, displayConfigValue(key, envValue)))
 			}
 		}
 	}
@@ -804,7 +804,7 @@ func showConfigYAMLOverrides(dbConfig map[string]string) {
 		}
 		val := config.GetString(key)
 		if val != "" {
-			yamlOverrides = append(yamlOverrides, fmt.Sprintf("  %s = %s", key, val))
+			yamlOverrides = append(yamlOverrides, fmt.Sprintf("  %s = %s", key, displayConfigValue(key, val)))
 		}
 	}
 
@@ -816,7 +816,7 @@ func showConfigYAMLOverrides(dbConfig map[string]string) {
 		if envName := config.EnvVarName(key); envName != "" {
 			src := config.GetValueSource(key)
 			if src == config.SourceEnvVar {
-				envWarnings = append(envWarnings, fmt.Sprintf("  %s: env %s=%q overrides config", key, envName, os.Getenv(envName)))
+				envWarnings = append(envWarnings, fmt.Sprintf("  %s: env %s=%q overrides config", key, envName, displayConfigValue(key, os.Getenv(envName))))
 			}
 		}
 	}
@@ -1339,7 +1339,7 @@ Examples:
 				}
 				results = append(results, map[string]string{
 					"key":      p.key,
-					"value":    p.value,
+					"value":    displayConfigValue(p.key, p.value),
 					"location": location,
 				})
 			}
@@ -1356,7 +1356,7 @@ Examples:
 				} else if p.key == "beads.role" {
 					location = " (in git config)"
 				}
-				fmt.Printf("Set %s = %s%s\n", p.key, p.value, location)
+				fmt.Printf("Set %s = %s%s\n", p.key, displayConfigValue(p.key, p.value), location)
 			}
 		}
 		return nil
@@ -1425,14 +1425,18 @@ func allRecognizedConfigPrefixes() []string {
 
 // recognizedConfigKeys lists valid non-namespaced config keys.
 var recognizedConfigKeys = map[string]bool{
-	"no-db": true, "json": true, "db": true, "actor": true,
+	"json": true, "db": true, "actor": true,
 	"identity": true, "no-push": true, "no-git-ops": true,
 	"node_id":                    true, // replica identity for the lease guard (read from yaml/env, never the DB)
 	"create.require-description": true, "beads.role": true,
 	"auto_compact_enabled": true, "schema_version": true,
 	"output.title-length": true,
-	"prime.max-memories":  true, "prime.max-memory-chars": true,
+	// The default --output-mode of bd bdp (yaml-only).
+	"bdp.output-mode":    true,
+	"prime.max-memories": true, "prime.max-memory-chars": true,
 	"prime.disabled": true,
+	// Per-repository opt-outs for git hook and .gitignore management (yaml-only).
+	config.HooksManageKey: true, config.GitignoreManageKey: true,
 	// Opt-in ceiling on the persistent-memory corpus, enforced by `bd
 	// remember` (0 = off). Yaml-only for the same reason the prime caps are:
 	// it is read through viper, so a DB-backed write would never be seen.
@@ -1467,13 +1471,22 @@ func isRecognizedConfigKey(key string) bool {
 // dash or underscore form silently produces a write that looks like it
 // succeeded but is never visible to 'bd create'. Reject both and point the
 // user at the right command.
+//
+// no-db is refused for a different reason: the JSONL-only mode it selected
+// is gone, so any value would be a setting nothing reads (GH#7387). 'bd config
+// unset no-db' still clears an old entry.
 func rejectProtectedConfigKey(key string) (string, bool) {
 	switch key {
 	case "issue_prefix", "issue-prefix":
 		return "Error: issue_prefix cannot be set via 'bd config set'.\n" +
 			"  - New project:       bd init --prefix <prefix>\n" +
 			"  - Fresh clone:       bd bootstrap\n" +
-			"  - Rename existing:   bd rename-prefix <new-prefix>", true
+			"  - Rename existing:   bd rename-prefix <new-prefix>\n" +
+			"  - New IDs only:      bd rename-prefix <new-prefix> --mint-only", true
+	case "no-db":
+		return "Error: no-db is obsolete and cannot be set.\n" +
+			"  bd keeps issues in its Dolt database; .beads/issues.jsonl is only an export of them.\n" +
+			"  - Remove an old entry:   bd config unset no-db", true
 	}
 	return "", false
 }

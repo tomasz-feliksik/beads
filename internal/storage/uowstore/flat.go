@@ -198,14 +198,13 @@ func (s *Store) GetEpicsEligibleForClosure(ctx context.Context) ([]*types.EpicSt
 
 // CreateIssue creates issue under DoltStore.CreateIssue's rules (see
 // txAdapter.create) and leaves the minted id in issue.ID. A create that did
-// not commit hands the struct back with the IDs it filled emptied again
-// (GH#8457; DoltStore on release/1.4.0 does not, it lacks #8470); an
-// indeterminate commit keeps them.
+// not commit hands the struct back with the IDs it filled emptied again, as
+// DoltStore does (GH#8457); an indeterminate commit keeps them.
 func (s *Store) CreateIssue(ctx context.Context, issue *types.Issue, actor string) error {
 	if issue == nil {
 		return fmt.Errorf("CreateIssue: issue must not be nil")
 	}
-	reset := snapshotUnsetCreateIDs([]*types.Issue{issue})
+	reset := issueops.SnapshotUnsetCreateIDs([]*types.Issue{issue})
 	err := s.write(ctx, func(ctx context.Context, uw uow.UnitOfWork) (string, error) {
 		// A replayed attempt must mint again, not treat the IDs the
 		// rolled-back attempt minted as ones the caller named.
@@ -215,7 +214,7 @@ func (s *Store) CreateIssue(ctx context.Context, issue *types.Issue, actor strin
 		}
 		return fmt.Sprintf("bd: create %s", issue.ID), nil
 	})
-	return resetCreateIDsIfRolledBack(err, reset)
+	return issueops.ResetCreateIDsIfRolledBack(err, reset)
 }
 
 // CreateIssues creates issues and their dependencies under
@@ -226,7 +225,7 @@ func (s *Store) CreateIssues(ctx context.Context, issues []*types.Issue, actor s
 			return fmt.Errorf("CreateIssues: issue %d must not be nil", i)
 		}
 	}
-	reset := snapshotUnsetCreateIDs(issues)
+	reset := issueops.SnapshotUnsetCreateIDs(issues)
 	err := s.write(ctx, func(ctx context.Context, uw uow.UnitOfWork) (string, error) {
 		reset()
 		if err := newTxAdapter(uw).create(ctx, issues, actor, createOpts{validatePrefix: true, withDeps: true}); err != nil {
@@ -234,7 +233,7 @@ func (s *Store) CreateIssues(ctx context.Context, issues []*types.Issue, actor s
 		}
 		return fmt.Sprintf("bd: create %d issue(s)", len(issues)), nil
 	})
-	return resetCreateIDsIfRolledBack(err, reset)
+	return issueops.ResetCreateIDsIfRolledBack(err, reset)
 }
 
 func (s *Store) UpdateIssue(ctx context.Context, id string, updates map[string]interface{}, actor string) error {

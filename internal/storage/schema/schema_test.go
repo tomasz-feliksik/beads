@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -69,7 +70,7 @@ func TestMigrateUpReturnsDirtyTablesErrorForPreExistingDirtyTable(t *testing.T) 
 	// pass runs (#4566: the seed must not ride the per-step pass commits).
 	expectIgnorePatternSeed(mock, 42)
 	// #4356: the open-time untrack reconcile runs right after the seed and
-	// before the no-work short-circuit. On a healthy database it is two reads
+	// before the no-work short-circuit. On a healthy database it is three reads
 	// and no writes.
 	expectIgnoredCursorHealNoop(mock)
 	// migrationWorkNeeded: mainSource.atLatest reads the current cursor; v42
@@ -167,6 +168,87 @@ func TestIgnoredPendingMigrationDirtyTablesDetectsWispDependencies(t *testing.T)
 	}
 	if len(touched) != 1 || touched[0] != "wisp_dependencies" {
 		t.Fatalf("touched = %v, want [wisp_dependencies]", touched)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet sql expectations: %v", err)
+	}
+}
+
+// TestMigrateUpRefusesIgnoredPendingDirtyTableBeforeMainMigrations pins the
+// #5816/#5168 refusal ordering: the ignored series' pending intersection
+// reads after the main series' preflight and refuses, typed, BEFORE any
+// numbered migration runs. The dirty `child_counters` table is untouched by
+// every pending main migration (the mocked cursor sits at 0061, and nothing
+// from 0062 on alters it) but touched by the ignored series' 0002, whose
+// DELETE runs inside a PREPARE string the raw-text scan must still attribute
+// to the table. With the ignored cursor table absent, every ignored
+// migration is pending, so the ignored intersection alone refuses — naming
+// only `child_counters` — and the pass issues no statement beyond its reads:
+// sqlmock's ordered expectations fail the next statement that is not the
+// deferred dolt_transaction_commit restoration, so met expectations prove
+// no migration write (DDL or cursor INSERT) happened before the refusal. The
+// suspend/restore pair additionally pins that the refusal unwinds through
+// the #4470 restoration.
+func TestMigrateUpRefusesIgnoredPendingDirtyTableBeforeMainMigrations(t *testing.T) {
+	failOnSwallowedAdvisory(t)
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New: %v", err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("pin mock connection: %v", err)
+	}
+	defer conn.Close()
+
+	cursor := eventsFlipVersion - 1
+
+	expectIgnorePatternSeedNoop(mock, cursor)
+	expectIgnoredCursorHealNoop(mock)
+	// migrationWorkNeeded: main cursor behind -> work needed (short-circuits
+	// before the ignored series is consulted).
+	expectCursorProbe(mock, "schema_migrations", true)
+	expectScalar(mock, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations", "version", cursor)
+	expectTransactionCommitSuspend(mock, 1)
+	// dirtyBeforeAll, then committableDirtyTables: `child_counters` dirty in
+	// the working set, never staged, and never one of the ignored names.
+	expectDirtyDoltStatusRow(mock, "child_counters", false)
+	expectDirtyDoltStatusRow(mock, "child_counters", false)
+	// The pre-pass main cursor (drives the aux-rekey dirtyBefore exemption).
+	expectCursorProbe(mock, "schema_migrations", true)
+	expectScalar(mock, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations", "version", cursor)
+	// auxRekeyExemptTables: no ignored cursor table, no local_metadata, so
+	// nothing is exempted and the dirty table stays in dirtyBefore.
+	expectCursorProbe(mock, "ignored_schema_migrations", false)
+	for range auxRekeyPasses {
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM INFORMATION_SCHEMA\.TABLES`).
+			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	}
+	// Main intersection: cursor read (the flow's last read before the ignored
+	// series' own intersection below), nothing touching `child_counters`.
+	expectCursorProbe(mock, "schema_migrations", true)
+	expectScalar(mock, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations", "version", cursor)
+	// Ignored intersection: no ignored cursor table, so its read stops at the
+	// existence probe; the pending ignored 0002 (DELETE FROM child_counters,
+	// inside a PREPARE string) refuses.
+	expectCursorProbe(mock, "ignored_schema_migrations", false)
+	// The deferred dolt_transaction_commit restoration is the refused flow's
+	// last statement — nothing between it and the refusal wrote.
+	expectTransactionCommitRestore(mock, 1, nil)
+
+	applied, err := MigrateUp(ctx, conn)
+	if applied != 0 {
+		t.Fatalf("MigrateUp() applied = %d, want 0 (no numbered migration runs)", applied)
+	}
+	var dirtyErr *DirtyTablesError
+	if !errors.As(err, &dirtyErr) {
+		t.Fatalf("MigrateUp() error = %v (%T), want *DirtyTablesError", err, err)
+	}
+	if len(dirtyErr.Tables) != 1 || dirtyErr.Tables[0] != "child_counters" {
+		t.Fatalf("DirtyTablesError.Tables = %v, want [child_counters]", dirtyErr.Tables)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet sql expectations: %v", err)
@@ -1188,43 +1270,125 @@ func TestEnsureDependenciesIDColumnBackfillsMissingIDsDeterministically(t *testi
 }
 
 func TestEnsureDependenciesIDColumnDropsExistingPrimaryKeyBeforeAddingID(t *testing.T) {
-	failOnSwallowedAdvisory(t)
-	db, mock, err := sqlmock.New()
-	if err != nil {
-		t.Fatalf("sqlmock.New: %v", err)
-	}
-	defer db.Close()
-
 	// The #4690 drifted shape can leave dependencies keyed some other way
 	// (e.g. a composite content-derived key predating the id column). A
 	// table carries only one PRIMARY KEY, so the existing one must be
 	// dropped before id can become it; the uk_dep_* natural-identity unique
 	// keys (0043) enforce the real uniqueness regardless.
-	columnQuery := `(?s)SELECT COUNT\(\*\) FROM INFORMATION_SCHEMA\.COLUMNS.*TABLE_NAME = \? AND COLUMN_NAME = \?`
-	mock.ExpectQuery(columnQuery).WithArgs("dependencies", "id").
-		WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(1))
-	mock.ExpectQuery(`(?s)SELECT issue_id, depends_on_issue_id, depends_on_wisp_id, depends_on_external\s+FROM dependencies\s+WHERE id IS NULL`).
-		WillReturnRows(sqlmock.NewRows([]string{"issue_id", "depends_on_issue_id", "depends_on_wisp_id", "depends_on_external"}))
-	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM dependencies WHERE id IS NULL`).
-		WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(0))
-	keyColumnQuery := `(?s)SELECT COUNT\(\*\) FROM INFORMATION_SCHEMA\.KEY_COLUMN_USAGE.*TABLE_NAME = \? AND COLUMN_NAME = \? AND CONSTRAINT_NAME = 'PRIMARY'`
-	mock.ExpectQuery(keyColumnQuery).WithArgs("dependencies", "id").
-		WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(0))
-	mock.ExpectExec(`ALTER TABLE dependencies MODIFY COLUMN id CHAR\(36\) NOT NULL`).
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	tableConstraintQuery := `(?s)SELECT COUNT\(\*\) FROM INFORMATION_SCHEMA\.TABLE_CONSTRAINTS.*TABLE_NAME = \? AND CONSTRAINT_TYPE = 'PRIMARY KEY'`
-	mock.ExpectQuery(tableConstraintQuery).WithArgs("dependencies").
-		WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(1))
-	mock.ExpectExec(`ALTER TABLE dependencies DROP PRIMARY KEY`).
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec(`ALTER TABLE dependencies ADD PRIMARY KEY \(id\)`).
-		WillReturnResult(sqlmock.NewResult(0, 0))
-
-	if err := ensureDependenciesIDColumn(context.Background(), db); err != nil {
-		t.Fatalf("ensureDependenciesIDColumn: %v", err)
+	//
+	// The foreign keys present come off first and go back last, in the same
+	// statement (replaceDependenciesPrimaryKeyWithID): Dolt refuses DROP
+	// PRIMARY KEY while a key 0043 re-added with FOREIGN_KEY_CHECKS off is
+	// declared, and one statement leaves no state in which a kill has lost a
+	// key. A key the table does not declare is neither dropped nor added.
+	//
+	// The re-add checks every row, so before it the rows each present key
+	// refuses are deleted, and each delete that removed rows is logged. A key
+	// the table does not declare deletes nothing.
+	const (
+		dropIssue    = "DROP FOREIGN KEY fk_dep_issue, "
+		dropTarget   = "DROP FOREIGN KEY fk_dep_issue_target, "
+		swapKey      = "DROP PRIMARY KEY, ADD PRIMARY KEY (id)"
+		addIssue     = ", ADD CONSTRAINT fk_dep_issue FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE ON UPDATE CASCADE"
+		addTarget    = ", ADD CONSTRAINT fk_dep_issue_target FOREIGN KEY (depends_on_issue_id) REFERENCES issues(id) ON DELETE CASCADE ON UPDATE CASCADE"
+		alterPrefix  = "ALTER TABLE dependencies "
+		deleteIssue  = "DELETE FROM dependencies WHERE issue_id NOT IN (SELECT id FROM issues)"
+		deleteTarget = "DELETE FROM dependencies WHERE depends_on_issue_id IS NOT NULL AND depends_on_issue_id NOT IN (SELECT id FROM issues)"
+		noticeIssue  = "schema: migration 0053: deleted 2 dependencies row(s) whose issue_id names an issue that does not exist, which fk_dep_issue refuses (its ON DELETE CASCADE deletes them with the issue)\n"
+		noticeTarget = "schema: migration 0053: deleted 1 dependencies row(s) whose depends_on_issue_id names an issue that does not exist, which fk_dep_issue_target refuses (its ON DELETE CASCADE deletes them with the issue)\n"
+	)
+	type deletion struct {
+		sql     string
+		deleted int64
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatalf("unmet sql expectations: %v", err)
+	for _, tc := range []struct {
+		name                string
+		hasIssue, hasTarget bool
+		deletes             []deletion
+		wantSQL             string
+		wantLog             string
+	}{
+		{
+			name: "both foreign keys", hasIssue: true, hasTarget: true,
+			deletes: []deletion{{deleteIssue, 2}, {deleteTarget, 1}},
+			wantSQL: alterPrefix + dropIssue + dropTarget + swapKey + addIssue + addTarget,
+			wantLog: noticeIssue + noticeTarget,
+		},
+		{
+			name: "fk_dep_issue only", hasIssue: true,
+			deletes: []deletion{{deleteIssue, 2}},
+			wantSQL: alterPrefix + dropIssue + swapKey + addIssue,
+			wantLog: noticeIssue,
+		},
+		{
+			name: "fk_dep_issue_target only", hasTarget: true,
+			deletes: []deletion{{deleteTarget, 1}},
+			wantSQL: alterPrefix + dropTarget + swapKey + addTarget,
+			wantLog: noticeTarget,
+		},
+		{
+			name: "both foreign keys and nothing to delete", hasIssue: true, hasTarget: true,
+			deletes: []deletion{{deleteIssue, 0}, {deleteTarget, 0}},
+			wantSQL: alterPrefix + dropIssue + dropTarget + swapKey + addIssue + addTarget,
+		},
+		{
+			name:    "no foreign keys",
+			wantSQL: alterPrefix + swapKey,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failOnSwallowedAdvisory(t)
+			logged := captureLog(t)
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatalf("sqlmock.New: %v", err)
+			}
+			defer db.Close()
+
+			columnQuery := `(?s)SELECT COUNT\(\*\) FROM INFORMATION_SCHEMA\.COLUMNS.*TABLE_NAME = \? AND COLUMN_NAME = \?`
+			mock.ExpectQuery(columnQuery).WithArgs("dependencies", "id").
+				WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(1))
+			mock.ExpectQuery(`(?s)SELECT issue_id, depends_on_issue_id, depends_on_wisp_id, depends_on_external\s+FROM dependencies\s+WHERE id IS NULL`).
+				WillReturnRows(sqlmock.NewRows([]string{"issue_id", "depends_on_issue_id", "depends_on_wisp_id", "depends_on_external"}))
+			mock.ExpectQuery(`SELECT COUNT\(\*\) FROM dependencies WHERE id IS NULL`).
+				WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(0))
+			keyColumnQuery := `(?s)SELECT COUNT\(\*\) FROM INFORMATION_SCHEMA\.KEY_COLUMN_USAGE.*TABLE_NAME = \? AND COLUMN_NAME = \? AND CONSTRAINT_NAME = 'PRIMARY'`
+			mock.ExpectQuery(keyColumnQuery).WithArgs("dependencies", "id").
+				WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(0))
+			mock.ExpectExec(`ALTER TABLE dependencies MODIFY COLUMN id CHAR\(36\) NOT NULL`).
+				WillReturnResult(sqlmock.NewResult(0, 0))
+			tableConstraintQuery := `(?s)SELECT COUNT\(\*\) FROM INFORMATION_SCHEMA\.TABLE_CONSTRAINTS.*TABLE_NAME = \? AND CONSTRAINT_TYPE = 'PRIMARY KEY'`
+			mock.ExpectQuery(tableConstraintQuery).WithArgs("dependencies").
+				WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(1))
+			namedConstraintQuery := `(?s)SELECT COUNT\(\*\) FROM INFORMATION_SCHEMA\.TABLE_CONSTRAINTS.*TABLE_NAME = \? AND CONSTRAINT_NAME = \?`
+			for _, fk := range []struct {
+				name    string
+				present bool
+			}{{"fk_dep_issue", tc.hasIssue}, {"fk_dep_issue_target", tc.hasTarget}} {
+				count := 0
+				if fk.present {
+					count = 1
+				}
+				mock.ExpectQuery(namedConstraintQuery).WithArgs("dependencies", fk.name).
+					WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(count))
+			}
+			for _, d := range tc.deletes {
+				mock.ExpectExec("^" + regexp.QuoteMeta(d.sql) + "$").
+					WillReturnResult(sqlmock.NewResult(0, d.deleted))
+			}
+			mock.ExpectExec("^" + regexp.QuoteMeta(tc.wantSQL) + "$").
+				WillReturnResult(sqlmock.NewResult(0, 0))
+
+			if err := ensureDependenciesIDColumn(context.Background(), db); err != nil {
+				t.Fatalf("ensureDependenciesIDColumn: %v", err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatalf("unmet sql expectations: %v", err)
+			}
+			if got := logged.String(); got != tc.wantLog {
+				t.Fatalf("logged %q, want %q", got, tc.wantLog)
+			}
+		})
 	}
 }
 
@@ -1342,7 +1506,7 @@ DROP TABLE IF EXISTS wisp_labels;
 DROP TABLE IF EXISTS wisps;
 DELETE FROM schema_migrations WHERE version = %d;
 `, LatestVersion())
-	migrationSQL, err := mainSource.files.ReadFile("migrations/0053_repair_rig_wisps.up.sql")
+	migrationSQL, err := fs.ReadFile(mainSource.files, "migrations/0053_repair_rig_wisps.up.sql")
 	if err != nil {
 		t.Fatalf("read 0053 migration: %v", err)
 	}
@@ -1375,7 +1539,7 @@ func TestMigration0056NoopsWithoutWispCommentsThroughDoltCLI(t *testing.T) {
 DROP TABLE IF EXISTS wisp_comments;
 DELETE FROM schema_migrations WHERE version = %d;
 `, LatestVersion())
-	migrationSQL, err := mainSource.files.ReadFile("migrations/0056_add_comments_keyset_index.up.sql")
+	migrationSQL, err := fs.ReadFile(mainSource.files, "migrations/0056_add_comments_keyset_index.up.sql")
 	if err != nil {
 		t.Fatalf("read 0056 migration: %v", err)
 	}
@@ -1412,7 +1576,7 @@ func TestMigration0065NoopsWithoutWispCommentsThroughDoltCLI(t *testing.T) {
 DROP TABLE IF EXISTS wisp_comments;
 DELETE FROM schema_migrations WHERE version = %d;
 `, LatestVersion())
-	migrationSQL, err := mainSource.files.ReadFile("migrations/0065_widen_wisp_comments_text.up.sql")
+	migrationSQL, err := fs.ReadFile(mainSource.files, "migrations/0065_widen_wisp_comments_text.up.sql")
 	if err != nil {
 		t.Fatalf("read 0065 migration: %v", err)
 	}
@@ -1473,7 +1637,7 @@ INSERT INTO wisp_child_counters (parent_id, last_child) VALUES (%s, 7);
 		doltSQLString(rigID), doltSQLString(targetID), doltSQLString(depid.New(sourceID, rigID)),
 		doltSQLString(sourceID), doltSQLString(rigID), doltSQLString(rigID),
 		doltSQLString(rigID), doltSQLString(rigID))
-	migrationSQL, err := mainSource.files.ReadFile("migrations/0053_repair_rig_wisps.up.sql")
+	migrationSQL, err := fs.ReadFile(mainSource.files, "migrations/0053_repair_rig_wisps.up.sql")
 	if err != nil {
 		t.Fatalf("read 0053 migration: %v", err)
 	}
@@ -1529,7 +1693,7 @@ VALUES (%s, %s, %s, 'blocks', NOW(), 'tester', JSON_OBJECT());
 		doltSQLString(blockerID), doltSQLString(blockedID),
 		doltSQLString(depid.New(blockedID, blockerID)), doltSQLString(blockedID), doltSQLString(blockerID))
 
-	migrationSQL, err := mainSource.files.ReadFile("migrations/0047_recompute_mixed_is_blocked.up.sql")
+	migrationSQL, err := fs.ReadFile(mainSource.files, "migrations/0047_recompute_mixed_is_blocked.up.sql")
 	if err != nil {
 		t.Fatalf("read 0047 migration: %v", err)
 	}
@@ -1588,9 +1752,25 @@ WHERE issue_id = %s
 			SELECT COUNT(*) AS c FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
 			WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'dependencies' AND CONSTRAINT_TYPE = 'PRIMARY KEY'`)[0]["c"] != "0"
 		if hasAnyPK {
-			b.WriteString("ALTER TABLE dependencies DROP PRIMARY KEY;\n")
+			// replaceDependenciesPrimaryKeyWithID's statements, for the
+			// foreign keys the table declares: delete the rows each refuses,
+			// then swap the key around them.
+			var present []dependenciesForeignKey
+			for _, fk := range dependenciesForeignKeys {
+				if queryDoltCSV(t, dir, fmt.Sprintf(`
+					SELECT COUNT(*) AS c FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
+					WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'dependencies' AND CONSTRAINT_NAME = %s`,
+					doltSQLString(fk.name)))[0]["c"] != "0" {
+					present = append(present, fk)
+				}
+			}
+			for _, fk := range present {
+				b.WriteString(fk.rejected + ";\n")
+			}
+			b.WriteString(dependenciesRekeySQL(present) + ";\n")
+		} else {
+			b.WriteString("ALTER TABLE dependencies ADD PRIMARY KEY (id);\n")
 		}
-		b.WriteString("ALTER TABLE dependencies ADD PRIMARY KEY (id);\n")
 	}
 	return b.String()
 }
@@ -1637,7 +1817,7 @@ DELETE FROM schema_migrations WHERE version = 53;
 	repairID := depid.New(sourceID, targetID)
 	runDoltSQL(t, dir, dependenciesIDRepairSQLForTest(t, dir, sourceID, targetID, repairID))
 
-	migrationSQL, err := mainSource.files.ReadFile("migrations/0053_repair_rig_wisps.up.sql")
+	migrationSQL, err := fs.ReadFile(mainSource.files, "migrations/0053_repair_rig_wisps.up.sql")
 	if err != nil {
 		t.Fatalf("read 0053 migration: %v", err)
 	}
@@ -1661,7 +1841,7 @@ func TestMigration0057IsIdempotentOnAlreadyLongtextEventsThroughDoltCLI(t *testi
 	runDoltCommand(t, dir, "init", "--name", "test", "--email", "test@example.com")
 	runDoltSQL(t, dir, AllMigrationsSQL())
 
-	migrationSQL, err := mainSource.files.ReadFile("migrations/0057_events_value_columns_idempotent_longtext.up.sql")
+	migrationSQL, err := fs.ReadFile(mainSource.files, "migrations/0057_events_value_columns_idempotent_longtext.up.sql")
 	if err != nil {
 		t.Fatalf("read 0057 migration: %v", err)
 	}
@@ -1776,7 +1956,7 @@ func TestFullChainFromPreWispsAndMissingDependenciesIDConvergesThroughDoltCLI(t 
 		if f.version > seedCursor {
 			continue
 		}
-		data, err := mainSource.files.ReadFile(mainSource.dir + "/" + f.name)
+		data, err := fs.ReadFile(mainSource.files, mainSource.dir+"/"+f.name)
 		if err != nil {
 			t.Fatalf("read %s: %v", f.name, err)
 		}
@@ -1843,7 +2023,7 @@ ALTER TABLE dependencies DROP COLUMN id;
 				b.WriteString(dependenciesIDRepairSQLForTest(t, dir, blockedID, blockerID, depID))
 				b.WriteString("\n")
 			}
-			data, err := mainSource.files.ReadFile(mainSource.dir + "/" + f.name)
+			data, err := fs.ReadFile(mainSource.files, mainSource.dir+"/"+f.name)
 			if err != nil {
 				t.Fatalf("read %s: %v", f.name, err)
 			}
@@ -1890,7 +2070,7 @@ ALTER TABLE dependencies DROP COLUMN id;
 				b.WriteString(wispArrivalSeqSQLForTest(t, dir))
 				b.WriteString("\n")
 			}
-			data, err := ignoredSource.files.ReadFile(ignoredSource.dir + "/" + f.name)
+			data, err := fs.ReadFile(ignoredSource.files, ignoredSource.dir+"/"+f.name)
 			if err != nil {
 				t.Fatalf("read ignored %s: %v", f.name, err)
 			}
@@ -1972,7 +2152,7 @@ ALTER TABLE dependencies DROP COLUMN id;
 		"0053_repair_rig_wisps.up.sql",
 		"0057_events_value_columns_idempotent_longtext.up.sql",
 	} {
-		data, err := mainSource.files.ReadFile(mainSource.dir + "/" + name)
+		data, err := fs.ReadFile(mainSource.files, mainSource.dir+"/"+name)
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)
 		}
@@ -2700,6 +2880,13 @@ func newWispsAbsentDB(t *testing.T) *wispsAbsentDB {
 	mock.ExpectQuery(`SELECT commit_hash FROM dolt_log WHERE message = \?`).
 		WithArgs(eventsFlipDropCommitMessage).
 		WillReturnRows(sqlmock.NewRows([]string{"commit_hash"}))
+	// The {ignored_schema_migrations, 32} repair's owed-key probe (no metadata
+	// table at HEAD, so no repair is owed) and its wisp-only recompute, which
+	// finds no wisps table.
+	mock.ExpectQuery(`SHOW TABLES AS OF 'HEAD' LIKE 'metadata'`).
+		WillReturnRows(sqlmock.NewRows([]string{"Tables_in_beads"}))
+	mock.ExpectQuery(`SELECT id FROM wisps`).
+		WillReturnError(errors.New("Error 1146: table not found: wisps"))
 	t.Cleanup(func() {
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Errorf("wispsAbsentDB: unmet sql expectations: %v", err)
@@ -2794,8 +2981,8 @@ func TestRunMigrationsUsesProvidedSource(t *testing.T) {
 	// fail this test's own regression check for an unrelated reason.
 	// wispsAbsentDB answers both the {ignored_schema_migrations, 7} and
 	// {..., 15} repairs' probes (ensureWispIsBlockedForRecompute dispatches
-	// at both) and the {..., 31} repair's drop-commit lookup instead of
-	// dodging them.
+	// at both), the {..., 31} repair's drop-commit lookup and the {..., 32}
+	// repair's owed-key probe instead of dodging them.
 	ignored, err := runMigrations(context.Background(), newWispsAbsentDB(t), ignoredSource, 0, 39, false)
 	if err != nil {
 		t.Fatalf("runMigrations(ignoredSource): %v", err)
@@ -2862,7 +3049,7 @@ func TestIgnoredMigration0017AddsWispsDeferUntilIndexThroughDoltCLI(t *testing.T
 	runDoltCommand(t, dir, "init", "--name", "test", "--email", "test@example.com")
 	runDoltSQL(t, dir, AllMigrationsSQL())
 
-	migrationSQL, err := ignoredSource.files.ReadFile("migrations/ignored/0017_add_wisps_defer_until_index.up.sql")
+	migrationSQL, err := fs.ReadFile(ignoredSource.files, "migrations/ignored/0017_add_wisps_defer_until_index.up.sql")
 	if err != nil {
 		t.Fatalf("read ignored 0017 up migration: %v", err)
 	}
@@ -2894,7 +3081,7 @@ DROP TABLE IF EXISTS wisp_labels;
 DROP TABLE IF EXISTS wisps;
 `)
 
-	migrationSQL, err := ignoredSource.files.ReadFile("migrations/ignored/0017_add_wisps_defer_until_index.up.sql")
+	migrationSQL, err := fs.ReadFile(ignoredSource.files, "migrations/ignored/0017_add_wisps_defer_until_index.up.sql")
 	if err != nil {
 		t.Fatalf("read ignored 0017 up migration: %v", err)
 	}

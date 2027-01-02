@@ -33,6 +33,15 @@ var trackedRuntimePatterns = []string{
 	"dolt-server.activity",    // GH#6191: gitignored, but gitignore cannot untrack already-committed copies
 	"dolt-server-config.yaml", // GH#6191: absolute cfg_dir + per-machine port; a committed copy breaks other clones
 
+	// GH#8318: gitignored, but gitignore cannot untrack already-committed copies.
+	// dolt-backup.json, dolt-config.log and dolt-mode-migration.json hold
+	// absolute paths; git rm --cached keeps an unfinished migration's journal.
+	"dolt-backup.json",
+	"dolt-backup-state.json",
+	"dolt-config.log",
+	".auto-import-issues.jsonl",
+	"dolt-mode-migration.json",
+
 	// Socket files
 	"bd.sock",
 	"bd.sock.startlock",
@@ -86,6 +95,13 @@ var sensitiveFilePrefixes = []string{
 	".root_password.",
 	"root_password.unbound-",
 }
+
+// noticeRecordPattern matches, anywhere under .beads/ (a proxied-server
+// root may be any directory there), the one-time notice records bd keeps in
+// a managed server's root (.bd_root_passwordless_noticed and the like) and
+// the temp files they are written through: per-user, per-machine state, so a
+// committed copy is never honored and only clutters other clones.
+const noticeRecordPattern = "*.bd_*_noticed*"
 
 // isSensitiveFileName reports whether base, a file's name, is one of
 // sensitiveFileNames or starts with one of sensitiveFilePrefixes.
@@ -202,6 +218,11 @@ func shouldFlagTrackedFile(rel string) bool {
 
 	// Check sensitive filenames anywhere in the tree
 	if isSensitiveFileName(base) {
+		return true
+	}
+
+	// Check notice records anywhere in the tree
+	if matched, _ := filepath.Match(noticeRecordPattern, base); matched {
 		return true
 	}
 

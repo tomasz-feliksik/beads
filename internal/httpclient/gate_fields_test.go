@@ -439,8 +439,8 @@ func TestUpdateSendsClosedBySessionToAServerThatAdvertisesIt(t *testing.T) {
 // session with its stderr notice — so this is the role's own guard.
 func TestUpdateRefusesClosedBySessionAgainstAServerWithoutTheToken(t *testing.T) {
 	w := &stubWire{update: &apigen.UpdateIssueResponse{Revision: "7"}}
-	// The neighbouring patch token is not this one.
-	store := gateServer(t, w, wire.CapIssuesUpdateGates)
+	// The neighbouring patch tokens are not this one.
+	store := gateServer(t, w, wire.CapIssuesUpdateGates, wire.CapIssuesUpdateLabelPrefixes)
 	served, err := store.ServesClosedBySessionPatch(t.Context())
 	if err != nil || served {
 		t.Fatalf("ServesClosedBySessionPatch = %v, %v; want false against a server without %s", served, err, wire.CapIssuesUpdateClosedBySession)

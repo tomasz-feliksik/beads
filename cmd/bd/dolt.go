@@ -20,6 +20,7 @@ import (
 	"github.com/steveyegge/beads/internal/config"
 	"github.com/steveyegge/beads/internal/configfile"
 	"github.com/steveyegge/beads/internal/debug"
+	"github.com/steveyegge/beads/internal/doltremote"
 	"github.com/steveyegge/beads/internal/doltserver"
 	"github.com/steveyegge/beads/internal/doltversion"
 	"github.com/steveyegge/beads/internal/remedy"
@@ -425,7 +426,7 @@ type remoteOnlyInLeftoverDatabaseError struct {
 func (e *remoteOnlyInLeftoverDatabaseError) Error() string {
 	named := make([]string, len(e.remotes))
 	for i, r := range e.remotes {
-		named[i] = remedy.PrintedValue(r.Name) + " (" + remedy.PrintedValue(r.URL) + ")"
+		named[i] = remedy.PrintedValue(r.Name) + " (" + remedy.PrintedValue(redactRemoteURL(r.URL)) + ")"
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "the Dolt server lists no remote, but the Dolt database in %s records %s, and bd cannot confirm that the server serves that directory.\n",
@@ -444,12 +445,12 @@ func (e *remoteOnlyInLeftoverDatabaseError) Error() string {
 func serverRemoteAddCommand(goos string, r storage.RemoteInfo) string {
 	if r.Ref == "" {
 		name, nameNote := remedy.CommandArg(goos, r.Name, "<name>")
-		url, urlNote := remedy.CommandArg(goos, r.URL, "<url>")
+		url, urlNote := remedy.CommandArg(goos, redactRemoteURL(r.URL), "<url>")
 		return "bd dolt remote add " + name + " " + url + nameNote + urlNote
 	}
 	stmt := fmt.Sprintf("CALL DOLT_REMOTE(%s, %s, %s, %s, %s)",
 		doltutil.SQLDoubleQuoted("add"), doltutil.SQLDoubleQuoted("--ref"),
-		doltutil.SQLDoubleQuoted(r.Ref), doltutil.SQLDoubleQuoted(r.Name), doltutil.SQLDoubleQuoted(r.URL))
+		doltutil.SQLDoubleQuoted(r.Ref), doltutil.SQLDoubleQuoted(r.Name), doltutil.SQLDoubleQuoted(redactRemoteURL(r.URL)))
 	arg, note := remedy.CommandArg(goos, stmt, "<statement>")
 	return "bd sql " + arg + note
 }
@@ -686,8 +687,12 @@ func adoptGitOriginRemoteForPush(ctx context.Context, st storage.DoltStorage, po
 	if err := config.SetYamlConfigInDir(beadsDir, "sync.remote", remoteURL); err != nil {
 		return false, fmt.Errorf("failed to persist sync.remote to config.yaml: %w", err)
 	}
-	fmt.Fprintln(os.Stderr, "Committing .beads/config.yaml (sync.remote) under your git identity.")
-	commitBeadsConfigForActiveRepo(ctx, "bd: update sync.remote")
+	// Named only for a commit that happened: a stealth workspace's
+	// config.yaml, or a .beads in a subdirectory, is not committed.
+	if commitBeadsConfigForActiveRepo(ctx, "bd: update sync.remote") {
+		fmt.Fprintln(os.Stderr, "Committing .beads/config.yaml (sync.remote) under your git identity.")
+	}
+	warnRecordedRemoteURLCredentialsIn(beadsDir, remoteURL)
 	return true, nil
 }
 
@@ -760,7 +765,10 @@ remote configured, bd can adopt one derived from git origin — only with
 consent: interactively, or via --yes; --no-adopt or BD_NO_REMOTE_ADOPT=1
 disables adoption entirely.
 For Hosted Dolt, set DOLT_REMOTE_USER and DOLT_REMOTE_PASSWORD environment
-variables for authentication.
+variables for authentication. In server mode the push runs in the Dolt server's
+process, which reads DOLT_REMOTE_PASSWORD and cloud credentials (AWS_*,
+GOOGLE_*, ...) from its own environment, not bd's: set them where the server
+starts and restart it.
 
 Use --force to overwrite remote changes (e.g., when the remote has
 uncommitted changes in its working set).
@@ -865,7 +873,10 @@ var doltPullCmd = &cobra.Command{
 
 Requires a Dolt remote to be configured in the database directory.
 For Hosted Dolt, set DOLT_REMOTE_USER and DOLT_REMOTE_PASSWORD environment
-variables for authentication.
+variables for authentication. In server mode the pull runs in the Dolt server's
+process, which reads DOLT_REMOTE_PASSWORD and cloud credentials (AWS_*,
+GOOGLE_*, ...) from its own environment, not bd's: set them where the server
+starts and restart it.
 
 Name a remote to pull from it instead of the default: 'bd dolt pull <remote>'
 or 'bd dolt pull --remote <remote>'. The remote must already exist (see
@@ -2001,8 +2012,8 @@ func confirmDoltRemoteOverwrite(surface, name, existingURL, newURL string) bool 
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
 		return true
 	}
-	fmt.Printf("  Remote %q already exists on %s: %s\n", name, surface, existingURL)
-	fmt.Printf("  Overwrite with: %s\n", newURL)
+	fmt.Printf("  Remote %q already exists on %s: %s\n", name, surface, redactRemoteURL(existingURL))
+	fmt.Printf("  Overwrite with: %s\n", redactRemoteURL(newURL))
 	fmt.Print("  Overwrite? (y/N): ")
 	reader := bufio.NewReader(os.Stdin)
 	response, err := reader.ReadString('\n')
@@ -2142,12 +2153,12 @@ var doltRemoteAddCmd = &cobra.Command{
 		allowGitOrigin, _ := cmd.Flags().GetBool("allow-git-origin")
 		if doltRemoteMatchesGitOrigin(args[1]) {
 			if !allowGitOrigin {
-				fmt.Fprintf(os.Stderr, "Error: refusing to add %q as a Dolt remote — this URL matches the git origin.\n", args[1])
+				fmt.Fprintf(os.Stderr, "Error: refusing to add %q as a Dolt remote — this URL matches the git origin.\n", redactRemoteURL(args[1]))
 				fmt.Fprintln(os.Stderr, "  Hint: use --allow-git-origin to proceed anyway (e.g. monorepo layout).")
 				fmt.Fprintln(os.Stderr, "  Hint: or set dolt.local-only=true to disable remote sync entirely.")
 				return SilentExit()
 			}
-			fmt.Fprintf(os.Stderr, "Warning: %q matches the git origin — proceeding because --allow-git-origin is set.\n", args[1])
+			fmt.Fprintf(os.Stderr, "Warning: %q matches the git origin — proceeding because --allow-git-origin is set.\n", redactRemoteURL(args[1]))
 		}
 		ctx := context.Background()
 		st := getStore()
@@ -2158,6 +2169,8 @@ var doltRemoteAddCmd = &cobra.Command{
 
 		result, err := ensureDoltRemote(ctx, st, name, url, confirmDoltRemoteOverwrite)
 		if err != nil {
+			// The store's error can repeat the URL being added.
+			err = doltremote.RedactError(err)
 			if jsonOutput {
 				_ = outputJSONError(err, "remote_add_failed")
 			} else {
@@ -2177,17 +2190,22 @@ var doltRemoteAddCmd = &cobra.Command{
 			if isGitRepo() {
 				commitBeadsConfig("bd: update sync.remote")
 			}
+			// Claim only what is so of the file written: committed, or
+			// else tracked (not a stealth workspace's, nor one outside git).
+			if configPath, err := config.FindConfigYAMLPath(); err == nil {
+				warnRemoteAddURLCredentials(filepath.Dir(configPath), name, url)
+			}
 		}
 
 		if jsonOutput {
 			if err := outputJSON(map[string]interface{}{
 				"name": name,
-				"url":  url,
+				"url":  redactRemoteURL(url),
 			}); err != nil {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			}
 		} else {
-			fmt.Printf("Added remote %q → %s\n", name, url)
+			fmt.Printf("Added remote %q → %s\n", name, redactRemoteURL(url))
 		}
 		return nil
 	},
@@ -2228,7 +2246,7 @@ var doltRemoteListCmd = &cobra.Command{
 		}
 
 		for _, r := range remotes {
-			fmt.Printf("%-20s %s\n", r.Name, r.URL)
+			fmt.Printf("%-20s %s\n", r.Name, redactRemoteURL(r.URL))
 		}
 		return nil
 	},
@@ -2247,8 +2265,8 @@ func formatDoltRemoteListJSON(remotes []storage.RemoteInfo) []doltRemoteListJSON
 	for _, r := range remotes {
 		out = append(out, doltRemoteListJSON{
 			Name:   r.Name,
-			URL:    r.URL,
-			SQLURL: r.URL,
+			URL:    redactRemoteURL(r.URL),
+			SQLURL: redactRemoteURL(r.URL),
 			Status: "ok",
 		})
 	}
@@ -2563,7 +2581,7 @@ func showDoltConfig(testConnection bool) error {
 		fmt.Println("  (none)")
 	} else {
 		for _, r := range remotes {
-			fmt.Printf("  %-16s %s\n", r.Name, r.URL)
+			fmt.Printf("  %-16s %s\n", r.Name, redactRemoteURL(r.URL))
 		}
 	}
 
@@ -2818,7 +2836,7 @@ func testDoltConnection() error {
 			// Test SSH connectivity by parsing host from URL
 			sshHost := extractSSHHost(r.URL)
 			if sshHost != "" {
-				fmt.Printf("  %s (%s)... ", r.Name, r.URL)
+				fmt.Printf("  %s (%s)... ", r.Name, redactRemoteURL(r.URL))
 				if testSSHConnectivity(sshHost) {
 					fmt.Printf("%s\n", ui.RenderPass("✓ reachable"))
 				} else {
@@ -2826,14 +2844,14 @@ func testDoltConnection() error {
 				}
 			}
 		} else if strings.HasPrefix(r.URL, "https://") || strings.HasPrefix(r.URL, "http://") {
-			fmt.Printf("  %s (%s)... ", r.Name, r.URL)
+			fmt.Printf("  %s (%s)... ", r.Name, redactRemoteURL(r.URL))
 			if testHTTPConnectivity(r.URL) {
 				fmt.Printf("%s\n", ui.RenderPass("✓ reachable"))
 			} else {
 				fmt.Printf("%s\n", ui.RenderWarn("✗ unreachable"))
 			}
 		} else {
-			fmt.Printf("  %s (%s)... skipped (no connectivity test for this scheme)\n", r.Name, r.URL)
+			fmt.Printf("  %s (%s)... skipped (no connectivity test for this scheme)\n", r.Name, redactRemoteURL(r.URL))
 		}
 	}
 	return nil
@@ -2941,34 +2959,59 @@ func testHTTPConnectivity(url string) bool {
 // does not connect through here: it stays usable against such a server so
 // it can still diagnose and repair (see doctor/fix.openFixDB).
 func openDoltServerConnection() (*sql.DB, func(), error) {
+	db, _, cleanup, err := openDoltServerConnectionAt()
+	return db, cleanup, err
+}
+
+// openDoltServerConnectionAt is openDoltServerConnection, and also names the
+// server it reached for a message: unix:<socket> when it dialed the
+// workspace's socket, else host:port, through the remedy printer.
+//
+// It dials over the store's transport: a live unix socket first, else TCP at
+// host:port (doltserver.SocketTransport). Beside a live socket, TCP alone
+// would reach whatever listens at the port, which can be another server
+// holding a database of the same name: a drop there removes the wrong
+// project's data. A socket is an address of its own, so a workspace whose
+// server only a socket names is dialed there rather than refused for want of
+// a port.
+func openDoltServerConnectionAt() (*sql.DB, string, func(), error) {
 	beadsDir := selectedDoltBeadsDir()
 	if beadsDir == "" {
-		return nil, nil, HandleErrorWithHint(activeWorkspaceNotFoundError(), diagHint())
+		return nil, "", nil, HandleErrorWithHint(activeWorkspaceNotFoundError(), diagHint())
 	}
 
 	cfg, err := loadDoltBackendConfig(beadsDir)
 	if err != nil {
-		return nil, nil, HandleError("%v", err)
+		return nil, "", nil, HandleError("%v", err)
 	}
 
 	host := cfg.GetDoltServerHost()
 	dc := doltserver.DialConfig(beadsDir)
 	port := dc.Port
-	if advice := unresolvedServerPortAdvice(host, port); advice != "" {
-		fmt.Fprintf(os.Stderr, "Error: no Dolt server port configured; %s\n", advice)
-		return nil, nil, SilentExit()
+	configuredSocket := cfg.GetDoltServerSocket()
+	if configuredSocket == "" {
+		if advice := unresolvedServerPortAdvice(host, port); advice != "" {
+			fmt.Fprintf(os.Stderr, "Error: no Dolt server port configured; %s\n", advice)
+			return nil, "", nil, SilentExit()
+		}
 	}
 	user := cfg.GetDoltServerUser()
 	password := os.Getenv("BEADS_DOLT_PASSWORD")
 	if password != "" {
 		// Refuse to send BEADS_DOLT_PASSWORD to a shared-config host the
 		// workspace never pinned, as the store's open does (GH#7886).
-		if err := doltserver.CheckEndpointTrust(beadsDir, cfg, host, port, cfg.GetDoltServerSocket()); err != nil {
-			return nil, nil, HandleError("%v", err)
+		if err := doltserver.CheckEndpointTrust(beadsDir, cfg, host, port, configuredSocket); err != nil {
+			return nil, "", nil, HandleError("%v", err)
 		}
 	}
 
+	socket := doltserver.SocketTransport(configuredSocket, host, port, 500*time.Millisecond)
+	location := doltutil.PrintedServerAddr(host, port)
+	if socket != "" {
+		location = remedy.PrintedValue("unix:" + socket)
+	}
 	connStr := doltutil.ServerDSN{
+		Socket:   socket,
 		Host:     host,
 		Port:     port,
 		User:     user,
@@ -2978,7 +3021,7 @@ func openDoltServerConnection() (*sql.DB, func(), error) {
 
 	db, err := sql.Open("mysql", connStr)
 	if err != nil {
-		return nil, nil, HandleError("connecting to Dolt server: %v", err)
+		return nil, "", nil, HandleError("connecting to Dolt server: %v", err)
 	}
 
 	db.SetMaxOpenConns(2)
@@ -2990,21 +3033,25 @@ func openDoltServerConnection() (*sql.DB, func(), error) {
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
-		fmt.Fprintf(os.Stderr, "Error: cannot reach Dolt server at %s: %v\n", doltutil.PrintedServerAddr(host, port), remedy.PrintedError(err))
-		fmt.Fprintln(os.Stderr, unreachableServerAdvice(beadsDir, host, dc))
-		return nil, nil, SilentExit()
+		fmt.Fprintf(os.Stderr, "Error: cannot reach Dolt server at %s: %v\n", location, remedy.PrintedError(err))
+		if socket != "" {
+			fmt.Fprintln(os.Stderr, "Verify the Dolt server is running and listening on that unix socket.")
+		} else {
+			fmt.Fprintln(os.Stderr, unreachableServerAdvice(beadsDir, host, dc))
+		}
+		return nil, "", nil, SilentExit()
 	}
 
-	subject := "dolt sql-server at " + doltutil.PrintedServerAddr(host, port)
+	subject := "dolt sql-server at " + location
 	if err := doltversion.CheckServer(ctx, db, subject, func(err error) {
 		debug.Logf("dolt: could not determine the version of %s; not checking it against the required minimum %s: %v\n",
 			subject, doltversion.RequiredMin, remedy.PrintedError(err))
 	}); err != nil {
 		_ = db.Close()
-		return nil, nil, HandleError("%s", err.Error())
+		return nil, "", nil, HandleError("%s", err.Error())
 	}
 
-	return db, func() { _ = db.Close() }, nil
+	return db, location, func() { _ = db.Close() }, nil
 }
 
 // unreachableServerAdvice is what to do about a Dolt server at host and dc's

@@ -161,6 +161,12 @@ type Config struct {
 	// the pre-existing behavior and stays the default on loopback: a zero
 	// Config serves exactly what it served before this field existed.
 	Auth *TokenFileAuth
+	// Authenticators are further members of the authenticator chain, asked in
+	// order after Auth (which, when set, is always first). Empty, with Auth
+	// nil, means no authentication. With more than one member in all, a
+	// request presenting more than one credential carrier is refused 400
+	// ambiguous_credential.
+	Authenticators []Authenticator
 	// InsecureNoAuth is the operator's explicit waiver for serving a
 	// non-loopback bind with no credential. It only ever permits; it never
 	// disables a configured Auth (that combination is refused).
@@ -170,6 +176,16 @@ type Config struct {
 	// service DNS name, which the rebinding defense would otherwise refuse;
 	// see newHostPolicy. Empty leaves today's policy exactly as it was.
 	AllowedHosts []string
+	// RequestContext, when non-nil, is called for every routed request, after
+	// the bearer check on a route that requires one (an auth-exempt route, and
+	// every route on a server without bearer authentication, reaches it with no
+	// credential checked) and before it is dispatched to its handler. It
+	// returns the context the handler runs with. A non-nil error refuses the request:
+	// the server answers with the status and code of a *RequestRefusal found
+	// via errors.As, or 403 "request_refused" otherwise, and the handler never
+	// runs. See request_context.go for the full contract. Nil leaves every
+	// request exactly as it was.
+	RequestContext func(r *http.Request) (context.Context, error)
 	// LargeApplyCeiling bounds how long POST /v0/beads/issues:batchApply may
 	// hold a write transaction for a request over largeApplyItemThreshold
 	// items (batch_apply.go). Zero takes DefaultLargeApplyCeiling (5
@@ -190,6 +206,10 @@ type Config struct {
 	// apply's remaining deadline plus drainGrace, but a SIGKILL from outside
 	// this process does not consult it. See engdocs/SERVE_RUNBOOK.md.
 	LargeApplyCeiling time.Duration
+	// Protocol is the wire protocols this server answers (bd serve
+	// --protocol). The zero value serves /v0 alone, exactly what it served
+	// before this field existed; BDP is opt-in (bdp_serve.go).
+	Protocol ServeProtocol
 	// Provider is where every database-touching handler opens its one unit of
 	// work per request.
 	Provider uow.UnitOfWorkProvider
@@ -403,6 +423,11 @@ type Config struct {
 	// a server without this flag would answer "you are caught up" to a consumer
 	// polling a workspace that will never emit a record.
 	EventsJournalEnabled bool
+	// EventsJournalRetainRows is the workspace's events-journal-retain-rows
+	// floor: every prune keeps at least the newest this many records. BDP's
+	// changefeed descriptor advertises it as the feed's retention
+	// (bdp_changes.go). Zero, or below, promises nothing.
+	EventsJournalRetainRows int
 	// ExternalDependencyPolicy reports that every ready, claim, claim-next,
 	// close, blocking-annotation and tree role this server answers from — the
 	// Provider's, or the individual role fields' — was composed through bd's
@@ -523,7 +548,10 @@ type Server struct {
 	// of queueing behind it.
 	largeApplyWaiting atomic.Bool
 	// auth is nil on an unauthenticated server, which is the loopback default.
-	auth *TokenFileAuth
+	// It is the first member of the authenticator chain; extraAuth holds the
+	// rest (Config.Authenticators). Both empty means no authentication.
+	auth      *TokenFileAuth
+	extraAuth []Authenticator
 	// semTimeout, semWarn, writeStall, watchPoll, watchBeat and drainTimeout
 	// default to the constants above. They are fields rather than constants
 	// at the point of use so the queueing, stalled-write, streaming and
@@ -634,7 +662,10 @@ func Listen(cfg Config) (*Server, error) {
 	// The same posture and allowlist rules the CLI applies, applied again here
 	// so a second caller of this package cannot assemble a Config that serves
 	// the whole surface to a network with no credential.
-	if err := ValidateAuthPosture(cfg.AllowNonLoopback, cfg.Auth != nil, cfg.InsecureNoAuth); err != nil {
+	if err := validAuthenticators(cfg.Authenticators); err != nil {
+		return nil, err
+	}
+	if err := ValidateAuthPosture(cfg.AllowNonLoopback, cfg.Auth != nil || len(cfg.Authenticators) > 0, cfg.InsecureNoAuth); err != nil {
 		return nil, err
 	}
 	for _, host := range cfg.AllowedHosts {
@@ -698,13 +729,14 @@ func Listen(cfg Config) (*Server, error) {
 		closing:         make(chan struct{}),
 		maxWatchStreams: maxWatchStreams,
 
-		log:      log.New(cfg.Stderr, "bd serve: ", log.LstdFlags|log.LUTC),
-		stdout:   cfg.Stdout,
-		ctxBody:  contextResponse(cfg.Workspace, cfg.SchemaVersion, advertisedCapabilities(cfg)),
-		hosts:    newHostPolicy(ip, cfg.AllowedHosts),
-		auth:     cfg.Auth,
-		idPrefix: prefix,
-		maxConns: maxConns,
+		log:       log.New(cfg.Stderr, "bd serve: ", log.LstdFlags|log.LUTC),
+		stdout:    cfg.Stdout,
+		ctxBody:   contextResponse(cfg.Workspace, cfg.SchemaVersion, advertisedCapabilities(cfg)),
+		hosts:     newHostPolicy(ip, cfg.AllowedHosts),
+		auth:      cfg.Auth,
+		extraAuth: slices.Clone(cfg.Authenticators),
+		idPrefix:  prefix,
+		maxConns:  maxConns,
 	}
 
 	ln, err := net.Listen("tcp", cfg.Addr)
@@ -1699,29 +1731,87 @@ func (s *Server) admitLargeApply(ctx context.Context) (runCtx context.Context, r
 	return runCtx, release, nil
 }
 
-// handler builds the whole request path: the route table's registrations, the
-// catch-all that keeps unrouted paths on the same error shape, and the
-// middleware in front of both.
+// handler builds the whole request path: every registration s.mounts() lists,
+// and the middleware in front of all of them.
+//
+// This loop is the only registration on the router
+// (TestNothingIsMountedOutsideTheMountTable): a handler mounted anywhere else
+// would be invisible to every census that ranges over s.mounts().
 func (s *Server) handler() http.Handler {
 	mux := http.NewServeMux()
+	for _, m := range s.mounts() {
+		mux.Handle(m.pattern, m.handler)
+	}
+	return s.withRequestContext(s.checkHost(mux))
+}
+
+// mount is one registration on the router: a ServeMux pattern, the handler
+// behind it, and the operations that handler answers.
+//
+// The posture each answer owes the request pipeline is declared by its route
+// row: whether it asks for the bearer credential (authExempt), compares the
+// Bd-Project-Id stamp (projectExempt) and the Bd-Wire-Revision floor
+// (wireRevisionExempt), takes a database slot (bypassSemaphore), and which op
+// its request line books. A request a mount holds but no row claims (the
+// catch-all, or a custom-method suffix no row registers) gets the unrouted
+// answer: 404 not_found, with no credential asked, no RequestContext hook run,
+// no stamp or floor compared, no slot taken and no op booked. The Host policy,
+// the request id, the response-wide headers, panic recovery and the request
+// line are not part of any posture: handler() wraps them around the whole
+// router, so no mount can opt out of them.
+type mount struct {
+	// pattern is exactly what the router registers.
+	pattern string
+	handler http.Handler
+	// rows are the operations answered here, in dispatch order: the one row
+	// for a pattern the router can spell, every row sharing a custom-method
+	// key, and none for the catch-all.
+	rows []route
+	// bdpOp names the BDP operation a mount of the BDP surface answers
+	// (bdpMounts). Such a mount has no v0 row: routeTable is v0's document.
+	// Its pipeline is bdpRoute's, the same for every BDP mount.
+	bdpOp string
+}
+
+// mounts lists every registration the router holds: one per route row the
+// router can spell, one per custom-method key the rows share, and the
+// catch-all. It builds handlers and nothing else, so a test can range over it
+// to ask what the server answers.
+func (s *Server) mounts() []mount {
+	var out []mount
+	if s.cfg.Protocol.servesBDP() {
+		out = append(out, s.bdpMounts()...)
+	}
 	// Rows carrying a customMethod SHARE a pattern, so they get one
 	// registration between them and a dispatcher in front. Collected in table
 	// order, which is the order customMethodTarget tries the suffixes in.
 	shared := map[string][]route{}
 	var sharedOrder []string
-	for _, rt := range routeTable {
+	// A BDP-only server mounts no v0 operation but liveness: /healthz answers
+	// for the process, whatever protocol it speaks, and a probe that 404s is
+	// a pod that restarts forever.
+	v0Rows := routeTable
+	if !s.cfg.Protocol.servesV0() {
+		v0Rows = nil
+		for _, rt := range routeTable {
+			if rt.op == OpHealth {
+				v0Rows = append(v0Rows, rt)
+			}
+		}
+	}
+	for _, rt := range v0Rows {
+		key := rt.method + " " + rt.pattern
 		if rt.customMethod == "" {
-			mux.Handle(rt.method+" "+rt.pattern, s.route(rt))
+			out = append(out, mount{pattern: key, handler: s.route(rt), rows: []route{rt}})
 			continue
 		}
-		key := rt.method + " " + rt.pattern
 		if _, seen := shared[key]; !seen {
 			sharedOrder = append(sharedOrder, key)
 		}
 		shared[key] = append(shared[key], rt)
 	}
 	for _, key := range sharedOrder {
-		mux.Handle(key, s.dispatchCustomMethod(shared[key]))
+		out = append(out, mount{pattern: key, handler: s.dispatchCustomMethod(shared[key]), rows: shared[key]})
 	}
 
 	// Not an operation and deliberately not in the route table: it exists so
@@ -1729,11 +1819,10 @@ func (s *Server) handler() http.Handler {
 	// net/http's text/plain default, which the document promises for EVERY
 	// non-2xx byte. A method mismatch on a known path lands here too and
 	// answers 404 rather than 405, because 405 is not in the v0 vocabulary.
-	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	out = append(out, mount{pattern: "/", handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, newResult(CodeNotFound, "no such route on this server"))
-	}))
-
-	return s.withRequestContext(s.checkHost(mux))
+	})})
+	return out
 }
 
 // reqInfo is the per-request record the log line is assembled from. Layers fill
@@ -1756,6 +1845,10 @@ type reqInfo struct {
 	// a refusal: the empty parameter name in `?=1` is a refusal with an empty
 	// value, not the absence of one.
 	refused *string
+	// authMethod and authSubject are the accepted Principal's Method and
+	// Subject, for the request line. Never a credential.
+	authMethod  string
+	authSubject string
 }
 
 // refuse records the value a middleware turned down, for the request line.
@@ -1842,6 +1935,14 @@ func (s *Server) withRequestContext(next http.Handler) http.Handler {
 			}
 			if rec.refused != nil {
 				fields = append(fields, "refused", *rec.refused)
+			}
+			// Who the chain let in. Only on an accepted credential; a shared
+			// secret has a method and no subject.
+			if rec.authMethod != "" {
+				fields = append(fields, "auth_method", rec.authMethod)
+			}
+			if rec.authSubject != "" {
+				fields = append(fields, "auth_subject", rec.authSubject)
 			}
 			s.event("request", fields...)
 
@@ -1948,6 +2049,11 @@ func (s *Server) closeStreams() {
 // id (server_project_id), so it must sit behind the authentication gate — an
 // unauthenticated caller is turned away by the 401 before the stamp is ever
 // compared, and so learns nothing about the workspace's identity.
+//
+// Config.RequestContext, when set, runs between the credential check and the
+// stamp check for every routed request — the auth-exempt ones too, which reach
+// it with no credential checked — and the context it returns is the one every
+// later check and the handler receive.
 func (s *Server) route(rt route) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec := requestInfo(r.Context())
@@ -1964,8 +2070,15 @@ func (s *Server) route(rt route) http.Handler {
 			r = r.WithContext(ctx)
 		}
 
-		if !rt.authExempt && s.auth != nil && !s.authorize(w, r, rec) {
+		if !rt.authExempt && s.authenticating() && !s.authorize(w, r, rec) {
 			return
+		}
+
+		if s.cfg.RequestContext != nil {
+			var ok bool
+			if r, ok = s.applyRequestContext(w, r, rec); !ok {
+				return
+			}
 		}
 
 		// Identity before resources: a stamp for the wrong workspace is turned
@@ -2016,58 +2129,70 @@ func (s *Server) route(rt route) http.Handler {
 // the log gets instead is the reason — which of the three client mistakes it
 // was — and the request id that ties it to the response.
 func (s *Server) authorize(w http.ResponseWriter, r *http.Request, rec *reqInfo) bool {
-	token, reason := bearerCredential(r.Header.Get("Authorization"))
-	if reason == "" {
-		ok, reloadErr := s.auth.Verify(token)
-		if reloadErr != nil {
-			// A reload that failed leaves the last-good token set in force, so
-			// this is not a refusal on its own — but it means the file the
-			// operator is rotating is unreadable, and nothing else would say so.
-			s.event("auth_reload_error", "request_id", rec.id, "error", reloadErr.Error())
-		}
-		if ok {
-			return true
-		}
-		reason = "unknown_token"
+	res := s.credentialAccepted(r, rec)
+	if res.verdict == authAccepted {
+		return true
 	}
-
-	s.event("auth_refused", "request_id", rec.id, "op", rec.op,
-		"reason", reason, "remote_addr", r.RemoteAddr)
-	s.fail(w, r, newResult(CodeUnauthenticated, ""))
+	setChallenges(w, challengeValues(s.authenticators(), res, r))
+	switch res.verdict {
+	case authAmbiguous:
+		s.fail(w, r, InvalidArgument(res.header, ReasonAmbiguousCredential, ambiguousCredentialDetail))
+	default:
+		s.fail(w, r, newResult(CodeUnauthenticated, ""))
+	}
 	return false
 }
 
-// bearerCredential extracts the token from an Authorization header value. It
-// returns a non-empty reason instead when there is nothing to verify, so the
-// log can separate a misconfigured client from a wrong or stale token.
+// credentialAccepted runs the authenticator chain over the request and logs a
+// refusal. It writes nothing: v0 (authorize) and BDP (bdpAuthorize) each
+// answer a refusal in their own vocabulary. An acceptance records the
+// principal on rec (its Method, and its Subject when it has one), so the
+// request line names what let the request in.
 //
-// The scheme is matched case-insensitively, which RFC 9110 requires.
-func bearerCredential(header string) (token, reason string) {
-	if strings.TrimSpace(header) == "" {
-		return "", "missing"
+// The presented credential appears in no log field: a refusal is logged by its
+// reason, a fixed token the authenticator chose and runChain vetted.
+func (s *Server) credentialAccepted(r *http.Request, rec *reqInfo) authResult {
+	res := runChain(s.authenticators(), r, func(err error) {
+		// A reload that failed leaves the last-good material in force, so
+		// this is not a refusal on its own — but it means the file the
+		// operator is rotating is unreadable, and nothing else would say so.
+		s.event("auth_reload_error", "request_id", rec.id, "error", err.Error())
+	})
+	if res.verdict == authAccepted {
+		rec.authMethod, rec.authSubject = res.principal.Method, res.principal.Subject
+		return res
 	}
-	rest, ok := strings.CutPrefix(header, "Bearer ")
-	if !ok {
-		scheme, tail, split := strings.Cut(header, " ")
-		if !split || !strings.EqualFold(scheme, "Bearer") {
-			return "", "malformed"
-		}
-		rest = tail
-	}
-	if token = strings.TrimSpace(rest); token == "" {
-		return "", "malformed"
-	}
-	return token, ""
+	s.event("auth_refused", "request_id", rec.id, "op", rec.op,
+		"reason", res.reason, "remote_addr", r.RemoteAddr)
+	return res
 }
+
+// authenticators is the chain: the token file first, then the configured
+// extras. It is derived on each call rather than stored so a server built
+// field by field (the package's own tests do) needs only auth set.
+func (s *Server) authenticators() []Authenticator {
+	if s.auth == nil {
+		return s.extraAuth
+	}
+	return append([]Authenticator{s.auth}, s.extraAuth...)
+}
+
+// authenticating reports whether the server checks credentials at all.
+func (s *Server) authenticating() bool { return s.auth != nil || len(s.extraAuth) > 0 }
 
 // authLabel describes the credential posture for the startup line. It names the
 // token FILE, never a token: the path is configuration an operator already
 // knows, and the contents are the secret.
 func (s *Server) authLabel() string {
-	if s.auth == nil {
+	chain := s.authenticators()
+	if len(chain) == 0 {
 		return "none"
 	}
-	return "bearer (" + s.auth.path + ")"
+	labels := make([]string, len(chain))
+	for i, a := range chain {
+		labels[i] = a.Label()
+	}
+	return strings.Join(labels, ", ")
 }
 
 // checkProjectStamp enforces per-request workspace identity. A client that
